@@ -1,0 +1,254 @@
+package rexconn_test
+
+import (
+	"bufio"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"go.uber.org/goleak"
+	"golang.org/x/crypto/ssh"
+
+	"github.com/vinhthang/rex-webui/internal/config"
+	"github.com/vinhthang/rex-webui/internal/rexconn"
+)
+
+type pipeConn struct {
+	net.Conn
+}
+
+func startMockSSHRexServer(t *testing.T, handler http.Handler) (addr string, knownHostsPath string, keyPath string, wrongKnownHostsPath string, cleanup func()) {
+	t.Helper()
+
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, otherPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSigner, err := ssh.NewSignerFromKey(otherPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, clientPub, clientPriv := func() (ed25519.PublicKey, ed25519.PublicKey, ed25519.PrivateKey) {
+		pub, priv, genErr := ed25519.GenerateKey(rand.Reader)
+		if genErr != nil {
+			t.Fatal(genErr)
+		}
+		return pub, pub, priv
+	}()
+	_ = clientPub
+	clientSSHPub, err := ssh.NewPublicKey(clientPriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pemBlock, err := ssh.MarshalPrivateKey(clientPriv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientKeyPEM := pem.EncodeToMemory(pemBlock)
+
+	backendSrv := httptest.NewServer(handler)
+	backendAddr := backendSrv.Listener.Addr().String()
+
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if string(key.Marshal()) == string(clientSSHPub.Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, fmt.Errorf("unauthorized key")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	keyPath = filepath.Join(dir, "id_ed25519")
+	if err := os.WriteFile(keyPath, clientKeyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	knownHostsPath = filepath.Join(dir, "known_hosts")
+	line := fmt.Sprintf("%s %s", ln.Addr().String(), string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())))
+	if err := os.WriteFile(knownHostsPath, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wrongKnownHostsPath = filepath.Join(dir, "wrong_known_hosts")
+	wrongLine := fmt.Sprintf("%s %s", ln.Addr().String(), string(ssh.MarshalAuthorizedKey(otherSigner.PublicKey())))
+	if err := os.WriteFile(wrongKnownHostsPath, []byte(wrongLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(context.Background())
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			tcpConn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				_, chans, reqs, hsErr := ssh.NewServerConn(c, srvCfg)
+				if hsErr != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for newChan := range chans {
+					if newChan.ChannelType() != "session" {
+						_ = newChan.Reject(ssh.UnknownChannelType, "unknown")
+						continue
+					}
+					ch, chReqs, chErr := newChan.Accept()
+					if chErr != nil {
+						continue
+					}
+					wg.Add(1)
+					go func(channel ssh.Channel, in <-chan *ssh.Request) {
+						defer wg.Done()
+						defer channel.Close()
+						for req := range in {
+							if req.Type == "exec" {
+								var payload struct{ Cmd string }
+								_ = ssh.Unmarshal(req.Payload, &payload)
+								if payload.Cmd != "/usr/bin/rex __internal dial-stdio" {
+									_ = req.Reply(false, nil)
+									return
+								}
+								_ = req.Reply(true, nil)
+								upConn, dialErr := net.Dial("tcp", backendAddr)
+								if dialErr != nil {
+									return
+								}
+								go func() {
+									_, _ = io.Copy(upConn, channel)
+									if tc, ok := upConn.(*net.TCPConn); ok {
+										_ = tc.CloseWrite()
+									}
+								}()
+								go func() {
+									<-ctx.Done()
+									_ = upConn.Close()
+									_ = channel.Close()
+								}()
+								_, _ = io.Copy(channel, upConn)
+								_ = upConn.Close()
+								_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+								return
+							}
+						}
+					}(ch, chReqs)
+				}
+			}(tcpConn)
+		}
+	}()
+
+	cleanup = func() {
+		cancel()
+		_ = ln.Close()
+		backendSrv.Close()
+		wg.Wait()
+	}
+	return ln.Addr().String(), knownHostsPath, keyPath, wrongKnownHostsPath, cleanup
+}
+
+func TestSSHDialerKnownHostsAndConcurrentStreams(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"), goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"))
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, "rex-ok:%s", r.URL.Path)
+	})
+	addr, khPath, keyPath, wrongKHPath, cleanup := startMockSSHRexServer(t, handler)
+	defer cleanup()
+
+	badMgr, err := rexconn.NewManager(config.AuthSSHConfig{
+		PrivateKeyPath: keyPath,
+		KnownHostsPath: wrongKHPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badMgr.Close()
+
+	badHost := config.HostSpec{
+		ID:       "bad",
+		Endpoint: "ssh://opc@" + addr,
+		RexBin:   "/usr/bin/rex",
+	}
+	if _, err := badMgr.Dial(context.Background(), badHost); err == nil {
+		t.Fatal("expected known_hosts mismatch to reject SSH dial")
+	}
+
+	mgr, err := rexconn.NewManager(config.AuthSSHConfig{
+		PrivateKeyPath: keyPath,
+		KnownHostsPath: khPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	host := config.HostSpec{
+		ID:       "arm10",
+		Endpoint: "ssh://opc@" + addr,
+		RexBin:   "/usr/bin/rex",
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, dialErr := mgr.Dial(ctx, host)
+			if dialErr != nil {
+				t.Errorf("dial %d: %v", idx, dialErr)
+				return
+			}
+			defer conn.Close()
+			path := fmt.Sprintf("/probe/%d", idx)
+			_, _ = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", path)
+			resp, respErr := http.ReadResponse(bufio.NewReader(conn), nil)
+			if respErr != nil {
+				t.Errorf("read resp %d: %v", idx, respErr)
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if string(body) != "rex-ok:"+path {
+				t.Errorf("body=%q want %q", string(body), "rex-ok:"+path)
+			}
+		}(i)
+	}
+	wg.Wait()
+}

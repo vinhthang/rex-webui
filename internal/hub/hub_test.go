@@ -1,0 +1,175 @@
+package hub_test
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/vinhthang/rex-webui/internal/config"
+	"github.com/vinhthang/rex-webui/internal/hub"
+)
+
+func mockControlServer(t *testing.T, hostID string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/control" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rex.control.v1"}})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		var hello map[string]any
+		if err := wsjson.Read(r.Context(), conn, &hello); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{
+			"type":         "welcome",
+			"api_revision": 31,
+			"client":       map[string]any{"resumed": false, "reconnect_token": "tok"},
+			"limits":       map[string]any{"max_message_bytes": 1048576},
+		})
+
+		for {
+			var req struct {
+				Type    string         `json:"type"`
+				ID      string         `json:"id"`
+				Method  string         `json:"method"`
+				Payload map[string]any `json:"payload"`
+			}
+			if err := wsjson.Read(r.Context(), conn, &req); err != nil {
+				return
+			}
+			switch req.Method {
+			case "session.attach_all":
+				_ = wsjson.Write(r.Context(), conn, map[string]any{
+					"type": "response",
+					"id":   req.ID,
+					"seq":  0,
+					"payload": map[string]any{
+						"sessions": []map[string]any{
+							{"session_id": "session:111", "label": hostID + "-work"},
+						},
+					},
+				})
+				// Emit an OSC 7501 block_event
+				_ = wsjson.Write(r.Context(), conn, map[string]any{
+					"type": "event",
+					"seq":  1,
+					"payload": map[string]any{
+						"type": "session_event",
+						"payload": map[string]any{
+							"session_id": "session:111",
+							"event": map[string]any{
+								"type": "block_event",
+								"payload": map[string]any{
+									"block_id":     "block:222",
+									"creator_name": "com.superlogical.terminal",
+									"name":         "program_status_changed",
+									"payload": map[string]any{
+										"id":     "",
+										"reason": "report",
+										"record": map[string]any{
+											"state":      "done",
+											"app":        "pytest",
+											"msg":        "tests passed on " + hostID,
+											"updated_at": time.Now().UTC().Format(time.RFC3339),
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+			case "session.view":
+				_ = wsjson.Write(r.Context(), conn, map[string]any{
+					"type": "response",
+					"id":   req.ID,
+					"seq":  1,
+					"payload": map[string]any{
+						"revision":   1,
+						"session_id": "session:111",
+						"windows": []map[string]any{
+							{
+								"window_id":        "window:1",
+								"focused_block_id": "block:222",
+								"layers": []map[string]any{
+									{
+										"layer_id": "layer:1",
+										"kind":     "tiled",
+										"blocks": []map[string]any{
+											{"block_id": "block:222", "creator_name": "com.superlogical.terminal"},
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+			case "com.superlogical.terminal.program_status":
+				_ = wsjson.Write(r.Context(), conn, map[string]any{
+					"type": "response",
+					"id":   req.ID,
+					"seq":  1,
+					"payload": map[string]any{
+						"records": []map[string]any{
+							{
+								"state":      "done",
+								"app":        "pytest",
+								"msg":        "tests passed on " + hostID,
+								"updated_at": time.Now().UTC().Format(time.RFC3339),
+							},
+						},
+					},
+				})
+			default:
+				raw, _ := json.Marshal(req)
+				_ = raw
+				_ = wsjson.Write(r.Context(), conn, map[string]any{"type": "response", "id": req.ID, "seq": 1, "payload": map[string]any{}})
+			}
+		}
+	}))
+}
+
+func TestHubAggregatesHealthyAndDegradedHostsAndOSC7501Attention(t *testing.T) {
+	srv1 := mockControlServer(t, "arm10")
+	defer srv1.Close()
+
+	dialer := func(ctx context.Context, host config.HostSpec) (net.Conn, error) {
+		if host.ID == "arm10" {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", srv1.Listener.Addr().String())
+		}
+		return nil, context.DeadlineExceeded
+	}
+
+	h := hub.New([]config.HostSpec{
+		{ID: "arm10", Label: "arm10", Arch: "arm64"},
+		{ID: "offline", Label: "offline", Arch: "amd64"},
+	}, dialer)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go h.Run(ctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := h.Snapshot()
+		if len(snap.Hosts) == 2 && snap.Hosts[0].Status == "online" && snap.Hosts[1].Status == "degraded" && len(snap.Attention) > 0 {
+			if snap.Attention[0].HostID != "arm10" || snap.Attention[0].State != "done" {
+				t.Fatalf("unexpected attention item: %+v", snap.Attention[0])
+			}
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("hub did not converge in time: %+v", h.Snapshot())
+}

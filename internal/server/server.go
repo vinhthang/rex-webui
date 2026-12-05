@@ -1,0 +1,178 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"mime"
+	"net"
+	"net/http"
+	"path"
+	"strings"
+
+	"github.com/vinhthang/rex-webui/internal/auth"
+	"github.com/vinhthang/rex-webui/internal/config"
+	"github.com/vinhthang/rex-webui/internal/hub"
+	"github.com/vinhthang/rex-webui/internal/wsproxy"
+)
+
+type DialFunc func(ctx context.Context, host config.HostSpec) (net.Conn, error)
+
+type Server struct {
+	cfg    config.Config
+	guard  *auth.Guard
+	hub    *hub.Hub
+	dial   DialFunc
+	static fs.FS
+	hosts  map[string]config.HostSpec
+}
+
+func New(cfg config.Config, guard *auth.Guard, h *hub.Hub, dial DialFunc, staticFS fs.FS) *Server {
+	_ = mime.AddExtensionType(".wasm", "application/wasm")
+	byID := make(map[string]config.HostSpec, len(cfg.Hosts))
+	for _, hs := range cfg.Hosts {
+		byID[hs.ID] = hs
+	}
+	return &Server{
+		cfg:    cfg,
+		guard:  guard,
+		hub:    h,
+		dial:   dial,
+		static: staticFS,
+		hosts:  byID,
+	}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
+	mux.HandleFunc("GET /api/me", s.handleMe)
+	mux.HandleFunc("GET /api/hosts", s.handleHosts)
+	mux.HandleFunc("GET /api/fleet/events", s.handleFleetSSE)
+	mux.HandleFunc("GET /api/hosts/{hostId}/control", s.handleControlWS)
+	mux.HandleFunc("GET /api/hosts/{hostId}/data", s.handleDataWS)
+	mux.HandleFunc("/", s.handleStatic)
+
+	if s.guard != nil {
+		return s.guard.Wrap(mux)
+	}
+	return mux
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"status":"ok"}`))
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	snap := s.hub.Snapshot()
+	online := 0
+	for _, h := range snap.Hosts {
+		if h.Status == "online" {
+			online++
+		}
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	fmt.Fprintf(w, "# TYPE rex_webui_hosts_total gauge\nrex_webui_hosts_total %d\n", len(snap.Hosts))
+	fmt.Fprintf(w, "# TYPE rex_webui_hosts_online gauge\nrex_webui_hosts_online %d\n", online)
+	fmt.Fprintf(w, "# TYPE rex_webui_attention_items gauge\nrex_webui_attention_items %d\n", len(snap.Attention))
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"email":     auth.UserFromContext(r.Context()),
+		"dev_local": s.cfg.DevLocal,
+		"version":   s.cfg.RexVersion,
+	})
+}
+
+func (s *Server) handleHosts(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.hub.Snapshot())
+}
+
+func (s *Server) handleFleetSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	writeSnap := func(snap hub.FleetSnapshot) {
+		b, _ := json.Marshal(snap)
+		_, _ = fmt.Fprintf(w, "event: fleet\ndata: %s\n\n", b)
+		flusher.Flush()
+	}
+
+	writeSnap(s.hub.Snapshot())
+	ch, unsub := s.hub.Subscribe()
+	defer unsub()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case snap, ok := <-ch:
+			if !ok {
+				return
+			}
+			writeSnap(snap)
+		}
+	}
+}
+
+func (s *Server) handleControlWS(w http.ResponseWriter, r *http.Request) {
+	s.proxyHostWS(w, r, "/api/control")
+}
+
+func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
+	s.proxyHostWS(w, r, "/api/data")
+}
+
+func (s *Server) proxyHostWS(w http.ResponseWriter, r *http.Request, upstreamPath string) {
+	if s.dial == nil {
+		http.Error(w, "dialer unconfigured", http.StatusServiceUnavailable)
+		return
+	}
+	hostID := r.PathValue("hostId")
+	spec, ok := s.hosts[hostID]
+	if !ok {
+		http.Error(w, "unknown host", http.StatusNotFound)
+		return
+	}
+	wsproxy.ServeHTTP(w, r, func(ctx context.Context) (net.Conn, error) {
+		return s.dial(ctx, spec)
+	}, upstreamPath)
+}
+
+func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
+	if s.static == nil {
+		http.NotFound(w, r)
+		return
+	}
+	clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+	if clean == "" || clean == "." {
+		clean = "index.html"
+	}
+	f, err := s.static.Open(clean)
+	if err != nil {
+		// SPA fallback for client routes
+		clean = "index.html"
+		f, err = s.static.Open(clean)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	_ = f.Close()
+	if strings.HasSuffix(clean, ".wasm") {
+		w.Header().Set("Content-Type", "application/wasm")
+	}
+	http.ServeFileFS(w, r, s.static, clean)
+}
