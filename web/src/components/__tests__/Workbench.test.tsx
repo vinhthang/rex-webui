@@ -1,8 +1,12 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { App } from '../../App';
 import { MobileKeybar } from '../MobileKeybar';
 import { AgentInboxDrawer } from '../AgentInboxDrawer';
 import { DiagnosticsDrawer } from '../DiagnosticsDrawer';
+import { MobileHomeScreen } from '../MobileHomeScreen';
 import { SplitStage } from '../SplitStage';
 import { TerminalPane } from '../TerminalPane';
 import type { RexControlClient } from '../../protocol/controlClient';
@@ -209,5 +213,277 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
     );
     expect(screen.getByTestId('terminal-pane-block:2')).toBeInTheDocument();
     expect(screen.getAllByTestId('pane-stash-btn')).toHaveLength(2);
+  });
+
+  it('renders MobileHomeScreen with fleet hosts, sessions, attention cards, and quick session creation', () => {
+    const onOpenSession = vi.fn();
+    const onCreateSession = vi.fn();
+    render(
+      <MobileHomeScreen
+        hosts={[
+          {
+            id: 'arm10',
+            label: 'arm10',
+            arch: 'arm64',
+            status: 'online',
+            session_count: 1,
+            sessions: [{ session_id: 'session:study', label: 'study' }],
+          },
+          {
+            id: 'gce10',
+            label: 'gce10',
+            arch: 'amd64',
+            status: 'online',
+            session_count: 1,
+            sessions: [{ session_id: 'session:icy', label: 'icy-terrace' }],
+          },
+        ]}
+        selectedHostId="arm10"
+        activeSessionId="session:study"
+        liveSessions={[{ session_id: 'session:study', label: 'study' }]}
+        attention={[
+          {
+            key: 'arm10|b1',
+            host_id: 'arm10',
+            host_label: 'arm10',
+            session_id: 'session:study',
+            block_id: 'block:1',
+            state: 'done',
+            app: 'agy',
+            msg: 'finished build',
+          },
+        ]}
+        unreadAttentionCount={1}
+        onOpenSession={onOpenSession}
+        onCreateSession={onCreateSession}
+        onOpenInbox={vi.fn()}
+        onOpenDiagnostics={vi.fn()}
+        onJumpAttention={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('mobile-home-screen')).toBeInTheDocument();
+    expect(screen.getByTestId('mobile-host-arm10')).toBeInTheDocument();
+    expect(screen.getByText('icy-terrace')).toBeInTheDocument();
+    expect(screen.getByText(/finished build/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /study/i }));
+    expect(onOpenSession).toHaveBeenCalledWith('arm10', 'session:study');
+
+    const input = screen.getByLabelText(/New session on arm10/i);
+    fireEvent.change(input, { target: { value: 'dev' } });
+    fireEvent.click(screen.getByRole('button', { name: /Create on arm10/i }));
+    expect(onCreateSession).toHaveBeenCalledWith('arm10', 'dev');
+  });
+
+  it('supports hybrid Prompt composer and 1-tap Raw Keys toggle in MobileKeybar', () => {
+    const onKey = vi.fn();
+    const onWrite = vi.fn();
+    const onRawModeChange = vi.fn();
+    render(
+      <MobileKeybar
+        onClientKey={onKey}
+        onWrite={onWrite}
+        onNextPane={vi.fn()}
+        rawMode={false}
+        onRawModeChange={onRawModeChange}
+      />,
+    );
+
+    const composer = screen.getByTestId('mobile-composer-input') as HTMLTextAreaElement;
+    const sendBtn = screen.getByTestId('mobile-composer-send');
+    fireEvent.change(composer, { target: { value: 'agy --version' } });
+    fireEvent.click(sendBtn);
+    expect(onWrite).toHaveBeenCalledWith('agy --version\r');
+    expect(composer.value).toBe('');
+
+    fireEvent.click(sendBtn);
+    expect(onWrite).toHaveBeenLastCalledWith('\r');
+
+    fireEvent.click(screen.getByTestId('mobile-input-mode-toggle'));
+    expect(onRawModeChange).toHaveBeenCalledWith(true);
+  });
+
+  it('omits duplicate .pane-header chrome when TerminalPane is rendered in compactMobile mode', () => {
+    const ctrl = makeMockControl();
+    const { container } = render(
+      <TerminalPane
+        hostId="arm10"
+        sessionId="session:1"
+        blockId="block:m1"
+        label="shell"
+        focused={true}
+        ownershipMode="owner"
+        control={ctrl}
+        wasm={noopWasm}
+        metadata={{
+          foregroundName: 'bash',
+          cwd: '/home/opc',
+          home: '/home/opc',
+          ports: [],
+          resumeRecords: [],
+        }}
+        compactMobile={true}
+        onFocus={vi.fn()}
+        onResizeFit={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('terminal-pane-block:m1')).toBeInTheDocument();
+    expect(container.querySelector('.pane-header')).toBeNull();
+    expect(screen.queryByTestId('pane-proc-cwd')).toBeNull();
+  });
+
+  it('drives App mobile Home -> full-bleed Terminal -> keyboard-open visualViewport resize -> Home Back flow', async () => {
+    const wasmBytes = readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm'));
+    const origWidth = window.innerWidth;
+    const origHeight = window.innerHeight;
+    const origFetch = globalThis.fetch;
+    const origWs = globalThis.WebSocket;
+    const origVv = window.visualViewport;
+
+    const vvListeners = new Map<string, Set<() => void>>();
+    const mockVv = {
+      height: 844,
+      offsetTop: 0,
+      addEventListener: (ev: string, fn: () => void) => {
+        if (!vvListeners.has(ev)) vvListeners.set(ev, new Set());
+        vvListeners.get(ev)!.add(fn);
+      },
+      removeEventListener: (ev: string, fn: () => void) => {
+        vvListeners.get(ev)?.delete(fn);
+      },
+    };
+
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 844 });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, writable: true, value: mockVv });
+    window.history.replaceState({}, '', '/');
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/ghostsnp.wasm')) {
+        return {
+          ok: true,
+          arrayBuffer: async () => wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength),
+        } as unknown as Response;
+      }
+      if (url === '/api/hosts') {
+        return {
+          ok: true,
+          json: async () => ({
+            hosts: [
+              { id: 'arm10', label: 'arm10', arch: 'arm64', status: 'online', session_count: 1, sessions: [{ session_id: 'session:study', label: 'study' }] },
+              { id: 'gce10', label: 'gce10', arch: 'amd64', status: 'online', session_count: 1, sessions: [{ session_id: 'session:icy', label: 'icy-terrace' }] },
+            ],
+            attention: [],
+          }),
+        } as unknown as Response;
+      }
+      return { ok: false } as Response;
+    }) as unknown as typeof fetch;
+
+    const studyView = {
+      revision: 1,
+      session_id: 'session:study',
+      label: 'study',
+      active_window_id: 'win:1',
+      windows: [
+        {
+          window_id: 'win:1',
+          label: 'lab',
+          focused_block_id: 'block:1',
+          layers: [
+            {
+              layer_id: 'layer:1',
+              kind: 'tiled',
+              bounds: [0, 0, 1, 1],
+              layout: { rect: [0, 0, 1, 1], block_id: 'block:1' },
+              blocks: [{ block_id: 'block:1', label: 'shell' }],
+            },
+          ],
+        },
+      ],
+    };
+
+    class MockControlWs {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      readyState = 1;
+      constructor(public url: string, public protocols?: string | string[]) {
+        queueMicrotask(() => this.onopen?.());
+      }
+      send(raw: string) {
+        if (!this.url.endsWith('/control')) return;
+        const msg = JSON.parse(raw);
+        if (msg.type === 'hello') {
+          queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ type: 'welcome', api_revision: 31, client: { client_id: 'c:1' } }) }));
+          return;
+        }
+        if (msg.method === 'session.bootstrap') {
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                seq: 1,
+                payload: {
+                  client_id: 'c:1',
+                  attach_all: { sessions: [{ session_id: 'session:study', label: 'study' }] },
+                  selected_session: { session: { session_id: 'session:study', label: 'study' }, view: studyView },
+                },
+              }),
+            }),
+          );
+          return;
+        }
+        if (msg.method === 'session.attach') {
+          queueMicrotask(() =>
+            this.onmessage?.({ data: JSON.stringify({ type: 'response', id: msg.id, seq: 2, payload: { view: studyView } }) }),
+          );
+          return;
+        }
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ type: 'response', id: msg.id, seq: 3, payload: { records: [], ports: [] } }) }),
+        );
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = MockControlWs as unknown as typeof WebSocket;
+
+    try {
+      const { container } = render(<App />);
+
+      await vi.waitFor(() => expect(screen.getByTestId('mobile-host-arm10')).toBeInTheDocument());
+      expect(screen.getByTestId('mobile-home-screen')).toBeInTheDocument();
+      expect(screen.getByTestId('mobile-host-gce10')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId('mobile-session-arm10-study'));
+      await vi.waitFor(() => expect(screen.getByTestId('mobile-terminal-header')).toBeInTheDocument());
+      expect(screen.getByTestId('mobile-composer-input')).toBeInTheDocument();
+      expect(screen.getByTestId('mobile-composer-send')).toBeInTheDocument();
+      expect(container.querySelector('.pane-header')).toBeNull();
+      expect(container.querySelector('.window-tabs')).toBeNull();
+
+      mockVv.height = 430;
+      for (const fn of vvListeners.get('resize') ?? []) fn();
+      await vi.waitFor(() => {
+        expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('430px');
+        expect(document.documentElement.dataset.keyboardOpen).toBe('true');
+      });
+
+      fireEvent.click(screen.getByTestId('mobile-back-btn'));
+      await vi.waitFor(() => expect(screen.getByTestId('mobile-home-screen')).toBeInTheDocument());
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: origHeight });
+      Object.defineProperty(window, 'visualViewport', { configurable: true, writable: true, value: origVv });
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWs;
+    }
   });
 });

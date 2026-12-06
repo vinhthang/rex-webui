@@ -2,9 +2,8 @@ export type OwnershipMode = 'owner' | 'observer';
 
 export const MOBILE_BREAKPOINT_PX = 900;
 
-export function computeOwnershipAction(viewportWidth: number, mobileClaimed: boolean): OwnershipMode {
-  if (viewportWidth >= MOBILE_BREAKPOINT_PX) return 'owner';
-  return mobileClaimed ? 'owner' : 'observer';
+export function computeOwnershipAction(_viewportWidth: number, viewOnlyLocked = false): OwnershipMode {
+  return viewOnlyLocked ? 'observer' : 'owner';
 }
 
 export interface OwnershipDeps {
@@ -36,13 +35,13 @@ export class OwnershipCoordinator {
     sessionId: string,
     blockIds: string[],
     viewportWidth: number,
-    mobileClaimed: boolean,
+    viewOnlyLocked: boolean,
     cols: number,
     rows: number,
     cellWidthPx?: number,
     cellHeightPx?: number,
   ): Promise<OwnershipMode> {
-    const mode = computeOwnershipAction(viewportWidth, mobileClaimed);
+    const mode = computeOwnershipAction(viewportWidth, viewOnlyLocked);
     const prevOwned = this.ownedBySession.get(sessionId) ?? new Set<string>();
 
     if (mode === 'observer') {

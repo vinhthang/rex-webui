@@ -48,6 +48,10 @@ export interface TerminalPaneProps {
   onDockBlock?: () => void;
   onZoomBlock?: () => void;
   onRenameBlock?: (label: string) => void;
+  compactMobile?: boolean;
+  viewportHeight?: number;
+  mobileRawMode?: boolean;
+  externalSearchSignal?: number;
 }
 
 export function TerminalPane({
@@ -70,13 +74,20 @@ export function TerminalPane({
   onDockBlock,
   onZoomBlock,
   onRenameBlock,
+  compactMobile = false,
+  viewportHeight,
+  mobileRawMode = false,
+  externalSearchSignal = 0,
 }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchAddonRef = useRef<SearchAddon | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const touchDragRef = useRef<{ lastY: number; remPx: number } | null>(null);
   const ownershipRef = useRef<OwnershipMode>(ownershipMode);
+  const compactRef = useRef<boolean>(compactMobile);
+  const rawModeRef = useRef<boolean>(mobileRawMode);
   const [dropActive, setDropActive] = useState(false);
   const [streamStatus, setStreamStatus] = useState<'connecting' | 'live' | 'exited'>('connecting');
   const [remoteDims, setRemoteDims] = useState<string>('');
@@ -87,6 +98,8 @@ export function TerminalPane({
   const [draftLabel, setDraftLabel] = useState(label || '');
 
   ownershipRef.current = ownershipMode;
+  compactRef.current = compactMobile;
+  rawModeRef.current = mobileRawMode;
 
   useEffect(() => {
     setDraftLabel(label || '');
@@ -266,14 +279,41 @@ export function TerminalPane({
         // Ignore transient unmounted size
       }
     }
-    if (focused) {
+    if (focused && (!compactRef.current || rawModeRef.current)) {
       termRef.current?.focus();
     }
-  }, [ownershipMode, focused]);
+  }, [ownershipMode, focused, mobileRawMode]);
+
+  useEffect(() => {
+    if (ownershipRef.current !== 'owner' || !fitRef.current || !termRef.current) return;
+    const raf = requestAnimationFrame(() => {
+      const t = termRef.current;
+      const f = fitRef.current;
+      if (!t || !f) return;
+      try {
+        f.fit();
+        t.scrollToBottom();
+        if (t.cols > 0 && t.rows > 0) {
+          onResizeFit(t.cols, t.rows);
+        }
+      } catch {
+        // Ignore transient resize failure
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [viewportHeight]);
+
+  useEffect(() => {
+    if (externalSearchSignal > 0) {
+      setSearchOpen((v) => !v);
+    }
+  }, [externalSearchSignal]);
 
   useEffect(() => {
     if (searchOpen) {
       queueMicrotask(() => searchInputRef.current?.focus());
+    } else {
+      searchAddonRef.current?.clearDecorations();
     }
   }, [searchOpen]);
 
@@ -325,11 +365,11 @@ export function TerminalPane({
 
   return (
     <div
-      className={`terminal-pane ${focused ? 'focused' : ''}`}
+      className={`terminal-pane ${focused ? 'focused' : ''} ${compactMobile ? 'compact-mobile' : ''}`}
       data-testid={`terminal-pane-${blockId}`}
       onMouseDown={() => {
         onFocus();
-        if (!searchOpen && !editingLabel) {
+        if (!searchOpen && !editingLabel && (!compactMobile || mobileRawMode)) {
           termRef.current?.focus();
         }
       }}
@@ -347,6 +387,7 @@ export function TerminalPane({
       onDragLeave={() => setDropActive(false)}
       onDrop={(e) => void handleDrop(e)}
     >
+      {!compactMobile && (
       <div className="pane-header">
         <span className="pane-title">
           <span className={`dot dot-${streamStatus}`} />
@@ -481,6 +522,7 @@ export function TerminalPane({
           )}
         </div>
       </div>
+      )}
 
       {searchOpen && (
         <div className="pane-search-bar" onClick={(e) => e.stopPropagation()}>
@@ -505,7 +547,7 @@ export function TerminalPane({
                 }
               } else if (e.key === 'Escape') {
                 setSearchOpen(false);
-                termRef.current?.focus();
+                if (!compactMobile || mobileRawMode) termRef.current?.focus();
               }
             }}
           />
@@ -531,7 +573,7 @@ export function TerminalPane({
             aria-label="Close find bar"
             onClick={() => {
               setSearchOpen(false);
-              termRef.current?.focus();
+              if (!compactMobile || mobileRawMode) termRef.current?.focus();
             }}
           >
             <X size={13} />
@@ -542,6 +584,34 @@ export function TerminalPane({
       <div
         ref={containerRef}
         className={`xterm-mount ${ownershipMode === 'observer' ? 'observer-scroll' : ''}`}
+        onTouchStart={(e) => {
+          if (e.touches.length === 1) {
+            touchDragRef.current = { lastY: e.touches[0].clientY, remPx: 0 };
+          }
+        }}
+        onTouchMove={(e) => {
+          const st = touchDragRef.current;
+          const term = termRef.current;
+          if (!st || !term || e.touches.length !== 1) return;
+          const curY = e.touches[0].clientY;
+          const dy = curY - st.lastY;
+          st.lastY = curY;
+          const total = st.remPx + dy;
+          const stepPx = 18;
+          const lines = Math.trunc(total / stepPx);
+          st.remPx = total - lines * stepPx;
+          if (lines !== 0) {
+            if (term.buffer.active.type === 'alternate') {
+              const keySeq = lines > 0 ? '\x1b[A' : '\x1b[B';
+              void control.terminalWrite(sessionId, blockId, keySeq.repeat(Math.min(6, Math.abs(lines))));
+            } else {
+              term.scrollLines(-lines);
+            }
+          }
+        }}
+        onTouchEnd={() => {
+          touchDragRef.current = null;
+        }}
       />
       {dropActive && <div className="drop-overlay">Drop files to upload & paste paths</div>}
     </div>

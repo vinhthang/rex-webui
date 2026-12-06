@@ -50,7 +50,7 @@ func FromEnv(cli *CLIOverrides) (Config, error) {
 		PublicBaseURL: strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")),
 		ProxySecret:   strings.TrimSpace(os.Getenv("PROXY_AUTH_SECRET")),
 		RexAppName:    "rex-webui",
-		RexVersion:    "0.2.0",
+		RexVersion:    "0.3.0",
 	}
 
 	if rawPort := strings.TrimSpace(os.Getenv("PORT")); rawPort != "" {

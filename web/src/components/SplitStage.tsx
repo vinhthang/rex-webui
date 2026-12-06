@@ -22,6 +22,10 @@ export interface SplitStageProps {
   onDockBlock?: (blockId: string, anchorBlockId: string) => void;
   onZoomBlock?: (blockId: string) => void;
   onRenameBlock?: (blockId: string, label: string) => void;
+  compactMobile?: boolean;
+  viewportHeight?: number;
+  mobileRawMode?: boolean;
+  externalSearchSignal?: number;
 }
 
 function firstBlockId(node: LayoutNode | null | undefined): string | null {
@@ -178,12 +182,53 @@ export function SplitStage(props: SplitStageProps) {
   const zoomedId = props.windowView.zoomed_block_id || props.windowView.tiled_zoomed_block_id;
 
   let visibleBlockCount = 0;
+  const visibleBlocks: Array<{ blockId: string; label?: string; layerKind: 'tiled' | 'floating' }> = [];
   for (const layer of layers) {
     if (layer.kind === 'floating' && layer.state === 'minimized') continue;
-    visibleBlockCount += layer.blocks?.length ?? 0;
+    for (const blk of layer.blocks ?? []) {
+      visibleBlockCount++;
+      if (blk.block_id) {
+        visibleBlocks.push({ blockId: blk.block_id, label: blk.label, layerKind: layer.kind });
+      }
+    }
   }
   const canStash = visibleBlockCount > 1;
   const anchorTiledBlockId = tiled?.blocks?.[0]?.block_id ?? null;
+
+  if (props.compactMobile && visibleBlocks.length > 0) {
+    const activeBid =
+      (props.windowView.focused_block_id && visibleBlocks.some((b) => b.blockId === props.windowView.focused_block_id)
+        ? props.windowView.focused_block_id
+        : visibleBlocks[0].blockId);
+    const activeMeta = visibleBlocks.find((b) => b.blockId === activeBid) ?? visibleBlocks[0];
+    return (
+      <div className="split-stage split-stage-mobile" data-testid="split-stage">
+        <div className="tiled-layer mobile-fullbleed">
+          <TerminalPane
+            key={`${props.hostId}-${props.sessionId}-${activeBid}`}
+            hostId={props.hostId}
+            sessionId={props.sessionId}
+            blockId={activeBid}
+            label={activeMeta.label}
+            focused={true}
+            ownershipMode={props.ownershipMode}
+            control={props.control}
+            wasm={props.wasm}
+            fontSize={props.fontSize}
+            metadata={props.paneMetaMap?.[activeBid]}
+            canStash={canStash}
+            layerKind={activeMeta.layerKind}
+            compactMobile={true}
+            viewportHeight={props.viewportHeight}
+            mobileRawMode={props.mobileRawMode}
+            externalSearchSignal={props.externalSearchSignal}
+            onFocus={() => props.onFocusBlock(activeBid)}
+            onResizeFit={(cols, rows) => props.onResizeFit(activeBid, cols, rows)}
+          />
+        </div>
+      </div>
+    );
+  }
 
   const renderLayerContent = (layer: LayerView) => {
     if (!layer.layout) return null;

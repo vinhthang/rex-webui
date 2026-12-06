@@ -227,7 +227,7 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error 
 			"kind":     "app",
 			"platform": "web",
 			"name":     "rex-webui-hub",
-			"version":  "0.2.0",
+			"version":  "0.3.0",
 			"label":    "hub-" + spec.ID,
 		},
 	}

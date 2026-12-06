@@ -2,23 +2,29 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
+  ChevronLeft,
   Columns2,
+  Eye,
   FolderOpen,
   Layers,
+  Lock,
   Maximize2,
   Menu,
   Minus,
   Monitor,
+  MoreHorizontal,
   Plus,
   RotateCcw,
   Rows2,
+  Search,
   Server,
-  Smartphone,
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import { AgentInboxDrawer } from './components/AgentInboxDrawer';
 import { DiagnosticsDrawer } from './components/DiagnosticsDrawer';
 import { FileExplorerDrawer } from './components/FileExplorerDrawer';
+import { MobileActionSheet } from './components/MobileActionSheet';
+import { MobileHomeScreen } from './components/MobileHomeScreen';
 import { MobileKeybar } from './components/MobileKeybar';
 import { SplitStage } from './components/SplitStage';
 import { RexControlClient } from './protocol/controlClient';
@@ -27,7 +33,9 @@ import {
   MOBILE_BREAKPOINT_PX,
   OwnershipCoordinator,
 } from './protocol/ownership';
+import { selectTrustedResumeCommand } from './protocol/paneMetadata';
 import { loadSnapshotWasm, type SnapshotWasmCodec } from './protocol/snapshotWasm';
+import { installVisualViewportVars } from './protocol/visualViewport';
 import type {
   AttentionItem,
   DiagnosticEvent,
@@ -97,7 +105,17 @@ export function App() {
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1440,
   );
-  const [mobileClaimed, setMobileClaimed] = useState(false);
+  const [viewportHeight, setViewportHeight] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.visualViewport?.height || window.innerHeight : 900,
+  );
+  const [viewOnlyLocked, setViewOnlyLocked] = useState(false);
+  const [mobileScreen, setMobileScreen] = useState<'home' | 'terminal'>(() =>
+    typeof window !== 'undefined' && window.location.hash === '#terminal' ? 'terminal' : 'home',
+  );
+  const [mobileRawMode, setMobileRawMode] = useState(false);
+  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
+  const [mobileSearchSignal, setMobileSearchSignal] = useState(0);
+
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= MOBILE_BREAKPOINT_PX : true,
   );
@@ -116,7 +134,7 @@ export function App() {
   const lastSizeRef = useRef<{ cols: number; rows: number }>({ cols: 120, rows: 36 });
   const pendingJumpRef = useRef<{ hostId: string; sessionId: string; blockId?: string } | null>(null);
 
-  const ownershipMode = computeOwnershipAction(viewportWidth, mobileClaimed);
+  const ownershipMode = computeOwnershipAction(viewportWidth, viewOnlyLocked);
   const isMobile = viewportWidth < MOBILE_BREAKPOINT_PX;
 
   useEffect(() => {
@@ -146,6 +164,23 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isMobile]);
 
+  // Track visualViewport for Android/iOS soft-keyboard resize & browser Back navigation
+  useEffect(() => {
+    const vvHandle = installVisualViewportVars(document, window, (snap) => {
+      setViewportWidth(snap.width);
+      setViewportHeight(snap.height);
+      setSidebarOpen((prev) => (snap.width < MOBILE_BREAKPOINT_PX ? false : prev || true));
+    });
+    const onPopState = () => {
+      setMobileScreen(window.location.hash === '#terminal' ? 'terminal' : 'home');
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      vvHandle.dispose();
+      window.removeEventListener('popstate', onPopState);
+    };
+  }, []);
+
   // Load ghostsnp.wasm once
   useEffect(() => {
     let alive = true;
@@ -160,17 +195,6 @@ export function App() {
     return () => {
       alive = false;
     };
-  }, []);
-
-  // Track responsive viewport width & automatically collapse sidebar on mobile
-  useEffect(() => {
-    const onResize = () => {
-      const w = window.innerWidth;
-      setViewportWidth(w);
-      setSidebarOpen((prev) => (w < MOBILE_BREAKPOINT_PX ? false : prev || true));
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
   }, []);
 
   // SSE subscription for cross-host fleet status & OSC 7501 attention items
@@ -438,7 +462,14 @@ export function App() {
         const jump = pendingJumpRef.current;
         if (jump && jump.hostId === selectedHostId) {
           pendingJumpRef.current = null;
-          await switchSession(jump.sessionId, jump.blockId);
+          if (jump.sessionId === '__create__') {
+            const created = await ctrl.createSession(jump.blockId || 'mobile');
+            const after = await ctrl.listSessions();
+            setSessions(after.sessions ?? []);
+            await switchSession(created.session_id);
+          } else {
+            await switchSession(jump.sessionId, jump.blockId);
+          }
           return;
         }
         if (boot.selected_session?.view) {
@@ -477,21 +508,22 @@ export function App() {
     return (activeWindow?.layers ?? []).filter((l) => l.kind === 'floating' && l.state === 'minimized');
   }, [activeWindow]);
 
-  // Sync resize ownership cleanly across desktop <-> mobile breakpoint or Claim Size toggle
+  // Sync resize ownership cleanly across desktop & mobile (auto-fit owner by default, disown if View-Only locked)
   useEffect(() => {
     const coord = coordRef.current;
     if (!coord || !activeSessionId || sessionView?.session_id !== activeSessionId || activeBlockIds.length === 0) return;
+    if (isMobile && mobileScreen !== 'terminal') return;
     void coord
       .syncViewport(
         activeSessionId,
         activeBlockIds,
         viewportWidth,
-        mobileClaimed,
+        viewOnlyLocked,
         lastSizeRef.current.cols,
         lastSizeRef.current.rows,
       )
       .catch(() => {});
-  }, [activeSessionId, sessionView?.session_id, activeBlockIds.join(','), viewportWidth, mobileClaimed]);
+  }, [activeSessionId, sessionView?.session_id, activeBlockIds.join(','), viewportWidth, viewOnlyLocked, isMobile, mobileScreen]);
 
   const mergedAttention = useMemo(() => {
     const map = new Map<string, AttentionItem>();
@@ -505,11 +537,63 @@ export function App() {
   ).length;
 
   const activeHost: HostSummary | undefined = fleet.hosts.find((h) => h.id === selectedHostId);
+  const activeSessionLabel =
+    sessions.find((s) => s.session_id === activeSessionId)?.label ||
+    sessionView?.label ||
+    activeSessionId?.slice(0, 12) ||
+    'session';
+
+  const focusedResumeChoice = focusedBlockId
+    ? selectTrustedResumeCommand(
+        paneMetaByBlock[focusedBlockId]?.resumeRecords,
+        paneMetaByBlock[focusedBlockId]?.foregroundName,
+      )
+    : null;
 
   const toggleDrawer = (target: 'inbox' | 'files' | 'diagnostics') => {
     setInboxOpen(target === 'inbox' ? (v) => !v : false);
     setFilesOpen(target === 'files' ? (v) => !v : false);
     setDiagnosticsOpen(target === 'diagnostics' ? (v) => !v : false);
+  };
+
+  const navigateMobileTerminal = () => {
+    setMobileScreen('terminal');
+    if (typeof window !== 'undefined' && window.location.hash !== '#terminal') {
+      window.history.pushState({ rexMobile: 'terminal' }, '', '#terminal');
+    }
+  };
+
+  const navigateMobileHome = () => {
+    setMobileSheetOpen(false);
+    setMobileScreen('home');
+    if (typeof window !== 'undefined' && window.location.hash === '#terminal') {
+      window.history.replaceState({ rexMobile: 'home' }, '', window.location.pathname + window.location.search);
+    }
+  };
+
+  const handleOpenMobileSession = (hostId: string, sessionId: string) => {
+    navigateMobileTerminal();
+    if (hostId === selectedHostId) {
+      if (sessionId !== activeSessionId) {
+        void switchSession(sessionId);
+      }
+    } else {
+      pendingJumpRef.current = { hostId, sessionId };
+      setSelectedHostId(hostId);
+    }
+  };
+
+  const handleCreateMobileSession = async (hostId: string, label?: string) => {
+    navigateMobileTerminal();
+    if (hostId === selectedHostId && controlRef.current) {
+      const res = await controlRef.current.createSession(label);
+      const list = await controlRef.current.listSessions();
+      setSessions(list.sessions ?? []);
+      await switchSession(res.session_id);
+    } else {
+      pendingJumpRef.current = { hostId, sessionId: '__create__', blockId: label };
+      setSelectedHostId(hostId);
+    }
   };
 
   const handleCreateSession = async () => {
@@ -600,12 +684,13 @@ export function App() {
     const coord = coordRef.current;
     if (!ctrl || !coord || !activeSessionId) return;
     if (ownershipMode === 'owner') {
-      void coord.syncViewport(activeSessionId, [blockId], viewportWidth, mobileClaimed, cols, rows).catch(() => {});
+      void coord.syncViewport(activeSessionId, [blockId], viewportWidth, viewOnlyLocked, cols, rows).catch(() => {});
     }
   };
 
   const handleJump = (hostId: string, sessionId: string, blockId: string) => {
     setInboxOpen(false);
+    if (isMobile) navigateMobileTerminal();
     if (hostId === selectedHostId) {
       void switchSession(sessionId, blockId);
     } else {
@@ -630,8 +715,260 @@ export function App() {
     }
   };
 
+  if (isMobile && mobileScreen === 'home') {
+    return (
+      <div className="app-shell is-mobile mobile-screen-home">
+        {errorBanner && <div className="error-banner">{errorBanner}</div>}
+        <MobileHomeScreen
+          hosts={fleet.hosts}
+          selectedHostId={selectedHostId}
+          activeSessionId={activeSessionId}
+          liveSessions={sessions}
+          attention={mergedAttention}
+          unreadAttentionCount={unreadAttentionCount}
+          onOpenSession={handleOpenMobileSession}
+          onCreateSession={handleCreateMobileSession}
+          onOpenInbox={() => toggleDrawer('inbox')}
+          onOpenDiagnostics={() => toggleDrawer('diagnostics')}
+          onJumpAttention={handleJump}
+        />
+        <AgentInboxDrawer
+          open={inboxOpen}
+          items={mergedAttention}
+          onClose={() => setInboxOpen(false)}
+          onJump={handleJump}
+        />
+        <DiagnosticsDrawer
+          open={diagnosticsOpen}
+          hostId={selectedHostId}
+          sessionId={activeSessionId}
+          clientId={controlRef.current?.clientId ?? null}
+          lastSeq={controlRef.current?.lastSeq ?? 0}
+          apiRevision={activeHost?.api_revision}
+          ownershipMode={ownershipMode}
+          wasmReady={Boolean(wasm)}
+          events={diagEvents}
+          onClear={() => setDiagEvents([])}
+          onClose={() => setDiagnosticsOpen(false)}
+        />
+      </div>
+    );
+  }
+
+  if (isMobile) {
+    const focusedIndex = focusedBlockId ? Math.max(0, activeBlockIds.indexOf(focusedBlockId)) : 0;
+    return (
+      <div className="app-shell is-mobile mobile-screen-terminal">
+        <header className="mobile-term-topbar" data-testid="mobile-terminal-header">
+          <button
+            type="button"
+            className="mobile-back-btn"
+            data-testid="mobile-back-btn"
+            aria-label="Back to sessions"
+            onClick={navigateMobileHome}
+          >
+            <ChevronLeft size={19} />
+          </button>
+
+          <button
+            type="button"
+            className="mobile-title-pill"
+            onClick={() => setMobileSheetOpen(true)}
+            title="Session & pane controls"
+          >
+            <span className={`dot dot-${activeHost?.status || controlStatus}`} />
+            <span className="mobile-title-text">
+              {selectedHostId || 'host'} · {activeSessionLabel}
+            </span>
+            {activeBlockIds.length > 1 && (
+              <span className="mobile-pane-count">
+                {focusedIndex + 1}/{activeBlockIds.length}
+              </span>
+            )}
+          </button>
+
+          <div className="mobile-term-actions">
+            <button
+              type="button"
+              data-testid="ownership-toggle"
+              className={`mobile-icon-pill ${viewOnlyLocked ? 'locked' : 'autofit'}`}
+              onClick={() => setViewOnlyLocked((v) => !v)}
+              aria-pressed={viewOnlyLocked}
+              title={viewOnlyLocked ? 'View-Only Locked (tap for Auto-Fit)' : 'Auto-Fit Owner (tap to lock View-Only)'}
+            >
+              {viewOnlyLocked ? <Lock size={13} /> : <Eye size={13} />}
+              <span>{viewOnlyLocked ? 'View-Only' : 'Auto-Fit'}</span>
+            </button>
+
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Search terminal"
+              onClick={() => setMobileSearchSignal((n) => n + 1)}
+            >
+              <Search size={15} />
+            </button>
+
+            {unreadAttentionCount > 0 && (
+              <button
+                type="button"
+                className="icon-btn"
+                data-testid="inbox-toggle"
+                aria-label="Inbox"
+                onClick={() => toggleDrawer('inbox')}
+              >
+                <Bell size={15} />
+                <span className="badge">{unreadAttentionCount}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="icon-btn"
+              data-testid="mobile-more-btn"
+              aria-label="More actions"
+              onClick={() => setMobileSheetOpen(true)}
+            >
+              <MoreHorizontal size={17} />
+            </button>
+          </div>
+        </header>
+
+        {errorBanner && <div className="error-banner">{errorBanner}</div>}
+
+        <main className="stage-shell mobile-stage-shell">
+          {activeWindow && activeSessionId && sessionView?.session_id === activeSessionId && selectedHostId && controlRef.current && wasm ? (
+            <SplitStage
+              key={`${selectedHostId}-${activeSessionId}`}
+              hostId={selectedHostId}
+              sessionId={activeSessionId}
+              windowView={activeWindow}
+              ownershipMode={ownershipMode}
+              control={controlRef.current}
+              wasm={wasm}
+              fontSize={fontSize}
+              paneMetaMap={paneMetaByBlock}
+              compactMobile={true}
+              viewportHeight={viewportHeight}
+              mobileRawMode={mobileRawMode}
+              externalSearchSignal={mobileSearchSignal}
+              onFocusBlock={(bid) => {
+                if (controlRef.current && activeSessionId) {
+                  void controlRef.current.focusBlock(activeSessionId, bid).then(() => refreshView(activeSessionId));
+                }
+              }}
+              onResizeFit={handleResizeFit}
+              onResizeSplit={() => {}}
+              onCloseBlock={(bid) => {
+                if (controlRef.current && activeSessionId) {
+                  void controlRef.current.closeBlock(activeSessionId, bid).then(() => refreshView(activeSessionId));
+                }
+              }}
+            />
+          ) : (
+            <div className="empty-stage">
+              {wasm ? 'Connecting to Rex host...' : 'Initializing Ghostty snapshot WASM codec...'}
+            </div>
+          )}
+        </main>
+
+        {focusedBlockId && activeSessionId && controlRef.current && (
+          <MobileKeybar
+            onClientKey={(k) => void controlRef.current?.sendClientKey(activeSessionId, focusedBlockId, k)}
+            onWrite={(txt) => void controlRef.current?.terminalWrite(activeSessionId, focusedBlockId, txt)}
+            onPaste={(txt) => void controlRef.current?.sendPaste(activeSessionId, focusedBlockId, txt)}
+            onNextPane={handleNextPane}
+            paneCount={activeBlockIds.length}
+            paneIndex={focusedIndex}
+            resumeChoice={focusedResumeChoice}
+            rawMode={mobileRawMode}
+            onRawModeChange={setMobileRawMode}
+          />
+        )}
+
+        <MobileActionSheet
+          open={mobileSheetOpen}
+          windows={sessionView?.windows ?? []}
+          activeWindow={activeWindow}
+          stashedLayers={stashedLayers}
+          focusedBlockId={focusedBlockId}
+          fontSize={fontSize}
+          onClose={() => setMobileSheetOpen(false)}
+          onSelectWindow={(wid) => {
+            if (controlRef.current && activeSessionId) {
+              void controlRef.current.focusWindow(activeSessionId, wid).then(() => refreshView(activeSessionId));
+            }
+          }}
+          onNewWindow={() => void handleNewWindow()}
+          onCloseWindow={(wid) => {
+            if (controlRef.current && activeSessionId) {
+              void controlRef.current.closeWindow(activeSessionId, wid).then(() => refreshView(activeSessionId));
+            }
+          }}
+          onFocusBlock={(bid) => {
+            if (controlRef.current && activeSessionId) {
+              void controlRef.current.focusBlock(activeSessionId, bid).then(() => refreshView(activeSessionId));
+            }
+          }}
+          onSplit={() => void handleSplit('vertical')}
+          onStashActiveBlock={() => {
+            if (!activeWindow || !focusedBlockId) return;
+            const ownerLayer = (activeWindow.layers ?? []).find((l) =>
+              l.blocks?.some((b) => b.block_id === focusedBlockId),
+            );
+            if (ownerLayer) {
+              void handleStashBlock(focusedBlockId, ownerLayer.kind, ownerLayer.layer_id);
+            }
+          }}
+          onRestoreLayer={(lid) => {
+            if (controlRef.current && activeSessionId) {
+              void controlRef.current
+                .setLayerState(activeSessionId, lid, 'normal', true)
+                .then(() => refreshView(activeSessionId));
+            }
+          }}
+          onZoomBlock={() => void handleZoom()}
+          onUndoClose={() => void handleUndoClose()}
+          onFontChange={(delta) => setFontSize((s) => clampFontSize(s + delta))}
+          onOpenFiles={() => toggleDrawer('files')}
+          onOpenInbox={() => toggleDrawer('inbox')}
+          onOpenSearch={() => setMobileSearchSignal((n) => n + 1)}
+          onOpenDiagnostics={() => toggleDrawer('diagnostics')}
+        />
+
+        <AgentInboxDrawer
+          open={inboxOpen}
+          items={mergedAttention}
+          onClose={() => setInboxOpen(false)}
+          onJump={handleJump}
+        />
+        <FileExplorerDrawer
+          open={filesOpen}
+          hostId={selectedHostId}
+          sessionId={activeSessionId}
+          blockId={focusedBlockId}
+          control={controlRef.current}
+          onClose={() => setFilesOpen(false)}
+        />
+        <DiagnosticsDrawer
+          open={diagnosticsOpen}
+          hostId={selectedHostId}
+          sessionId={activeSessionId}
+          clientId={controlRef.current?.clientId ?? null}
+          lastSeq={controlRef.current?.lastSeq ?? 0}
+          apiRevision={activeHost?.api_revision}
+          ownershipMode={ownershipMode}
+          wasmReady={Boolean(wasm)}
+          events={diagEvents}
+          onClear={() => setDiagEvents([])}
+          onClose={() => setDiagnosticsOpen(false)}
+        />
+      </div>
+    );
+  }
+
   return (
-    <div className={`app-shell ${isMobile ? 'is-mobile' : 'is-desktop'}`}>
+    <div className="app-shell is-desktop">
       <header className="topbar">
         <div className="topbar-left">
           <button
@@ -670,75 +1007,53 @@ export function App() {
         </div>
 
         <div className="topbar-actions">
-          {!isMobile && (
-            <>
-              <button type="button" className="btn-sm" onClick={() => void handleNewWindow()} title="New tab window">
-                <Plus size={13} /> Win
-              </button>
-              <button type="button" className="btn-sm" onClick={() => void handleSplit('horizontal')} title="Split horizontal">
-                <Columns2 size={13} /> Split H
-              </button>
-              <button type="button" className="btn-sm" onClick={() => void handleSplit('vertical')} title="Split vertical">
-                <Rows2 size={13} /> Split V
-              </button>
-              <button type="button" className="btn-sm" onClick={() => void handleNewLayer()} title="Floating layer">
-                <Layers size={13} /> Float
-              </button>
-              <button type="button" className="btn-sm" onClick={() => void handleZoom()} title="Toggle pane zoom">
-                <Maximize2 size={13} />
-              </button>
-              <button type="button" className="btn-sm" onClick={() => void handleUndoClose()} title="Undo last close">
-                <RotateCcw size={13} />
-              </button>
-              <div className="font-ctrl" title="Terminal font size (Ctrl/Cmd +/-)">
-                <button
-                  type="button"
-                  className="btn-xs"
-                  aria-label="Decrease font size"
-                  onClick={() => setFontSize((s) => clampFontSize(s - 1))}
-                >
-                  <Minus size={11} />
-                </button>
-                <span className="font-size-readout">{fontSize}px</span>
-                <button
-                  type="button"
-                  className="btn-xs"
-                  aria-label="Increase font size"
-                  onClick={() => setFontSize((s) => clampFontSize(s + 1))}
-                >
-                  <Plus size={11} />
-                </button>
-              </div>
-            </>
-          )}
-
-          {isMobile && (
-            <button type="button" className="btn-sm" onClick={() => void handleSplit('vertical')} title="Split pane">
-              <Rows2 size={13} /> Split
+          <button type="button" className="btn-sm" onClick={() => void handleNewWindow()} title="New tab window">
+            <Plus size={13} /> Win
+          </button>
+          <button type="button" className="btn-sm" onClick={() => void handleSplit('horizontal')} title="Split horizontal">
+            <Columns2 size={13} /> Split H
+          </button>
+          <button type="button" className="btn-sm" onClick={() => void handleSplit('vertical')} title="Split vertical">
+            <Rows2 size={13} /> Split V
+          </button>
+          <button type="button" className="btn-sm" onClick={() => void handleNewLayer()} title="Floating layer">
+            <Layers size={13} /> Float
+          </button>
+          <button type="button" className="btn-sm" onClick={() => void handleZoom()} title="Toggle pane zoom">
+            <Maximize2 size={13} />
+          </button>
+          <button type="button" className="btn-sm" onClick={() => void handleUndoClose()} title="Undo last close">
+            <RotateCcw size={13} />
+          </button>
+          <div className="font-ctrl" title="Terminal font size (Ctrl/Cmd +/-)">
+            <button
+              type="button"
+              className="btn-xs"
+              aria-label="Decrease font size"
+              onClick={() => setFontSize((s) => clampFontSize(s - 1))}
+            >
+              <Minus size={11} />
             </button>
-          )}
+            <span className="font-size-readout">{fontSize}px</span>
+            <button
+              type="button"
+              className="btn-xs"
+              aria-label="Increase font size"
+              onClick={() => setFontSize((s) => clampFontSize(s + 1))}
+            >
+              <Plus size={11} />
+            </button>
+          </div>
 
           <button
             type="button"
             data-testid="ownership-toggle"
             className={`btn-sm ownership-btn ${ownershipMode}`}
-            onClick={() => {
-              if (isMobile) setMobileClaimed((v) => !v);
-            }}
-            title={
-              isMobile
-                ? 'Mobile defaults to non-destructive Observer Mode. Click to claim/release terminal size.'
-                : 'Desktop automatically owns terminal dimensions.'
-            }
+            onClick={() => setViewOnlyLocked((v) => !v)}
+            title="Auto-Fit owns terminal dimensions. Click to lock View-Only Observer mode."
           >
-            {isMobile ? <Smartphone size={13} /> : <Monitor size={13} />}
-            <span>
-              {ownershipMode === 'observer'
-                ? 'Observing · Claim Size'
-                : isMobile
-                  ? 'Owner (Claimed)'
-                  : 'Owner'}
-            </span>
+            <Monitor size={13} />
+            <span>{ownershipMode === 'observer' ? 'View-Only' : 'Owner'}</span>
           </button>
 
           <button
@@ -759,7 +1074,7 @@ export function App() {
             onClick={() => toggleDrawer('files')}
           >
             <FolderOpen size={13} />
-            {!isMobile && <span>Files</span>}
+            <span>Files</span>
           </button>
 
           <button
@@ -770,7 +1085,7 @@ export function App() {
             onClick={() => toggleDrawer('diagnostics')}
           >
             <Activity size={13} />
-            {!isMobile && <span>Diag</span>}
+            <span>Diag</span>
           </button>
         </div>
       </header>
@@ -786,10 +1101,7 @@ export function App() {
                   type="button"
                   data-testid={`host-item-${h.id}`}
                   className={`nav-item ${selectedHostId === h.id ? 'active' : ''}`}
-                  onClick={() => {
-                    setSelectedHostId(h.id);
-                    if (isMobile) setSidebarOpen(false);
-                  }}
+                  onClick={() => setSelectedHostId(h.id)}
                 >
                   <span className={`dot dot-${h.status}`} />
                   <Server size={14} />
@@ -838,10 +1150,7 @@ export function App() {
                   type="button"
                   data-testid={`session-item-${s.label || s.session_id}`}
                   className={`nav-item ${activeSessionId === s.session_id ? 'active' : ''}`}
-                  onClick={() => {
-                    void switchSession(s.session_id);
-                    if (isMobile) setSidebarOpen(false);
-                  }}
+                  onClick={() => void switchSession(s.session_id)}
                 >
                   <span className="nav-label">{s.label || s.session_id.slice(0, 14)}</span>
                 </button>
@@ -996,14 +1305,6 @@ export function App() {
             <div className="empty-stage">
               {wasm ? 'Connecting to Rex host...' : 'Initializing Ghostty snapshot WASM codec...'}
             </div>
-          )}
-
-          {isMobile && focusedBlockId && activeSessionId && controlRef.current && (
-            <MobileKeybar
-              onClientKey={(k) => void controlRef.current?.sendClientKey(activeSessionId, focusedBlockId, k)}
-              onWrite={(txt) => void controlRef.current?.terminalWrite(activeSessionId, focusedBlockId, txt)}
-              onNextPane={handleNextPane}
-            />
           )}
         </main>
 
