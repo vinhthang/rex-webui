@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { RexControlClient } from '../protocol/controlClient';
 import { RexTerminalDataStream } from '../protocol/dataStream';
+import { cleanPasteText, mapKeyboardEventToClientKey } from '../protocol/keyMapper';
 import { uploadRexFileBatch } from '../protocol/bytesTransfer';
 import type { OwnershipMode } from '../protocol/ownership';
 import {
@@ -170,6 +171,26 @@ export function TerminalPane({
       if (!cleaned) return;
       void control.terminalWrite(sessionId, blockId, cleaned);
     });
+    term.attachCustomKeyEventHandler((ev) => {
+      const mapped = mapKeyboardEventToClientKey(ev, { hasSelection: term.hasSelection() });
+      if (mapped.kind === 'xterm') return true;
+      if (mapped.kind === 'browser') return false;
+      ev.preventDefault();
+      if (ev.type === 'keydown') {
+        void control.sendClientKey(sessionId, blockId, mapped.payload);
+      }
+      return false;
+    });
+    const onPasteCapture = (e: ClipboardEvent) => {
+      const raw = e.clipboardData?.getData('text/plain') ?? '';
+      e.preventDefault();
+      e.stopPropagation();
+      const cleaned = cleanPasteText(raw);
+      if (cleaned) {
+        void control.sendPaste(sessionId, blockId, cleaned);
+      }
+    };
+    el.addEventListener('paste', onPasteCapture, true);
     const onScrollDisp = term.onScroll(() => {
       const active = term.buffer.active;
       setIsScrolledUp(active.viewportY < active.baseY);
@@ -247,6 +268,7 @@ export function TerminalPane({
 
     return () => {
       alive = false;
+      el.removeEventListener('paste', onPasteCapture, true);
       ro.disconnect();
       onScrollDisp.dispose();
       onDataDisp.dispose();

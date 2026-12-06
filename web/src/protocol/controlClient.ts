@@ -63,7 +63,7 @@ export class RexControlClient {
             kind: 'app',
             platform: 'web',
             name: 'rex-webui',
-            version: '0.4.0',
+            version: '0.5.0',
           },
         };
         if (this.reconnectToken) {
@@ -416,6 +416,7 @@ export class RexControlClient {
       extra_style: true,
       extra_scrolling_region: true,
       extra_hyperlink: true,
+      extra_kitty_keyboard: true,
       max_bytes: 983040,
     });
   }

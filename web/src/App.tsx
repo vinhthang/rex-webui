@@ -11,6 +11,7 @@ import {
   Lock,
   Maximize2,
   Menu,
+  MessageSquarePlus,
   Minus,
   Monitor,
   MoreHorizontal,
@@ -121,6 +122,7 @@ export function App() {
   const [readerLoading, setReaderLoading] = useState(false);
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
   const [mobileSearchSignal, setMobileSearchSignal] = useState(0);
+  const [desktopComposerOpen, setDesktopComposerOpen] = useState(false);
   const readerRef = useRef<HTMLDivElement | null>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
@@ -1130,6 +1132,17 @@ export function App() {
 
           <button
             type="button"
+            className={`btn-sm ${desktopComposerOpen ? 'btn-active' : ''}`}
+            data-testid="desktop-composer-toggle"
+            title="Toggle floating multi-line & voice composer"
+            onClick={() => setDesktopComposerOpen((v) => !v)}
+          >
+            <MessageSquarePlus size={13} />
+            <span>Prompt</span>
+          </button>
+
+          <button
+            type="button"
             className={`btn-sm ${inboxOpen ? 'btn-active' : ''}`}
             data-testid="inbox-toggle"
             onClick={() => toggleDrawer('inbox')}
@@ -1376,6 +1389,23 @@ export function App() {
           ) : (
             <div className="empty-stage">
               {wasm ? 'Connecting to Rex host...' : 'Initializing Ghostty snapshot WASM codec...'}
+            </div>
+          )}
+
+          {desktopComposerOpen && activeSessionId && focusedBlockId && controlRef.current && (
+            <div className="desktop-floating-dock">
+              <MobileKeybar
+                onClientKey={(k) => void controlRef.current?.sendClientKey(activeSessionId, focusedBlockId, k)}
+                onWrite={(txt) => controlRef.current?.terminalWrite(activeSessionId, focusedBlockId, txt)}
+                onPaste={(txt) => controlRef.current?.sendPaste(activeSessionId, focusedBlockId, txt)}
+                onNextPane={handleNextPane}
+                paneCount={activeBlockIds.length}
+                paneIndex={Math.max(0, activeBlockIds.indexOf(focusedBlockId))}
+                resumeChoice={focusedResumeChoice}
+                defaultKeysExpanded={false}
+                desktopMode={true}
+                onClose={() => setDesktopComposerOpen(false)}
+              />
             </div>
           )}
         </main>

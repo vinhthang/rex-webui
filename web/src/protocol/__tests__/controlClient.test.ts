@@ -45,7 +45,7 @@ describe('RexControlClient', () => {
     await vi.waitFor(() => expect(ws.sent).toHaveLength(1));
 
     const hello = JSON.parse(ws.sent[0]);
-    expect(hello).toMatchObject({ type: 'hello', api_revision: 31, client: { version: '0.4.0' } });
+    expect(hello).toMatchObject({ type: 'hello', api_revision: 31, client: { version: '0.5.0' } });
     expect(ws.protocols).toBe('rex.control.v1');
 
     ws.emitServer({
@@ -211,6 +211,27 @@ describe('RexControlClient', () => {
         method: 'com.superlogical.terminal.ports',
         expectedPayload: { session_id: 'session:1', block_id: 'block:1', args: {} },
         reply: { status: 'ok', ports: [{ port: 8767, protocol: 'tcp' }] },
+      },
+      {
+        call: () => client.terminalFormatVt('session:1', 'block:1'),
+        method: 'com.superlogical.terminal.format',
+        expectedPayload: {
+          session_id: 'session:1',
+          block_id: 'block:1',
+          args: {
+            format: 'vt',
+            extra_cursor: true,
+            extra_modes: true,
+            extra_palette: true,
+            extra_style: true,
+            extra_scrolling_region: true,
+            extra_hyperlink: true,
+            extra_kitty_keyboard: true,
+            max_bytes: 983040,
+          },
+        },
+        reply: { content: 'vt-data', eof: true },
+        expectedResult: 'vt-data',
       },
       {
         call: () => client.terminalFormatText('session:1', 'block:1'),

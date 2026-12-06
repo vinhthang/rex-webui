@@ -7,7 +7,9 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Terminal as TerminalIcon,
+  X,
 } from 'lucide-react';
+import { cleanPasteText } from '../protocol/keyMapper';
 import type { ResumeChoice } from '../protocol/paneMetadata';
 import {
   createSpeechDictation,
@@ -39,6 +41,8 @@ export interface MobileKeybarProps {
   onRawModeChange?: (raw: boolean) => void;
   defaultKeysExpanded?: boolean;
   onKeysExpandedChange?: (expanded: boolean) => void;
+  desktopMode?: boolean;
+  onClose?: () => void;
 }
 
 const KEY_DEFS: Array<{ label: string; keyCode: string; codepoint: number; seq: string }> = [
@@ -71,6 +75,8 @@ export function MobileKeybar({
   onRawModeChange,
   defaultKeysExpanded = true,
   onKeysExpandedChange,
+  desktopMode = false,
+  onClose,
 }: MobileKeybarProps) {
   const [ctrl, setCtrl] = useState(false);
   const [alt, setAlt] = useState(false);
@@ -85,7 +91,7 @@ export function MobileKeybar({
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const speechRef = useRef<SpeechDictationHandle | null>(null);
 
-  const isRaw = rawMode ?? internalRaw;
+  const isRaw = desktopMode ? false : (rawMode ?? internalRaw);
   const showKeyStrip = isRaw || keysExpanded;
   const speechSupported = isSpeechRecognitionSupported();
 
@@ -195,17 +201,33 @@ export function MobileKeybar({
     setListening(true);
   };
 
+  const insertNewlineAtCursor = () => {
+    const el = inputRef.current;
+    const start = el?.selectionStart ?? draft.length;
+    const end = el?.selectionEnd ?? draft.length;
+    const next = `${draft.slice(0, start)}\n${draft.slice(end)}`;
+    setDraft(next);
+    queueMicrotask(() => {
+      const target = inputRef.current;
+      if (!target) return;
+      target.focus();
+      const caret = start + 1;
+      target.setSelectionRange?.(caret, caret);
+    });
+  };
+
   const submitPrompt = async () => {
     if (listening) stopVoice();
-    const value = draft;
+    const cleaned = cleanPasteText(draft);
     setDraft('');
-    if (!value) {
+    if (!cleaned) {
       await onWrite('\r');
-    } else if (value.includes('\n') && onPaste) {
-      await onPaste(value);
+    } else if (cleaned.includes('\n') && onPaste) {
+      await onPaste(cleaned);
+      await new Promise((r) => setTimeout(r, 35));
       await onWrite('\r');
     } else {
-      await onWrite(`${value}\r`);
+      await onWrite(`${cleaned}\r`);
     }
     queueMicrotask(() => inputRef.current?.focus());
   };
@@ -302,27 +324,51 @@ export function MobileKeybar({
 
           <textarea
             ref={inputRef}
-            rows={1}
+            rows={2}
             data-testid="mobile-composer-input"
             className="mobile-composer-input"
-            placeholder="Message agy or command (↵ newline, ↑ sends)..."
+            placeholder={
+              desktopMode
+                ? 'Type multi-line prompt or voice input (Shift+Enter = new line, Enter = send)...'
+                : 'Type multi-line prompt (Enter = new line, ↑ = send)...'
+            }
             autoCapitalize="none"
             autoCorrect="off"
             autoComplete="off"
             spellCheck={false}
-            enterKeyHint="enter"
+            enterKeyHint={desktopMode ? 'send' : 'enter'}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                 e.preventDefault();
                 void submitPrompt();
+                return;
+              }
+              if (desktopMode && e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+                e.preventDefault();
+                void submitPrompt();
+                return;
+              }
+              if (desktopMode && e.key === 'Escape' && onClose) {
+                e.preventDefault();
+                onClose();
               }
             }}
           />
 
           <div className="mobile-composer-toolbar">
             <div className="mobile-composer-left">
+              <button
+                type="button"
+                className="kb-chip"
+                data-testid="composer-newline-btn"
+                title="Insert new line"
+                onClick={insertNewlineAtCursor}
+              >
+                <span>↵</span>
+              </button>
               <button
                 type="button"
                 className={`kb-chip ${keysExpanded ? 'active' : ''}`}
@@ -333,16 +379,18 @@ export function MobileKeybar({
                 <SlidersHorizontal size={12} />
                 <span>Keys</span>
               </button>
-              <button
-                type="button"
-                className="kb-chip"
-                data-testid="mobile-input-mode-toggle"
-                onClick={() => setMode(true)}
-                title="Switch to Direct Raw Keys (vim/htop)"
-              >
-                <TerminalIcon size={12} />
-                <span>Raw</span>
-              </button>
+              {!desktopMode && (
+                <button
+                  type="button"
+                  className="kb-chip"
+                  data-testid="mobile-input-mode-toggle"
+                  onClick={() => setMode(true)}
+                  title="Switch to Direct Raw Keys (vim/htop)"
+                >
+                  <TerminalIcon size={12} />
+                  <span>Raw</span>
+                </button>
+              )}
               {resumeChoice && (
                 <button
                   type="button"
@@ -390,6 +438,18 @@ export function MobileKeybar({
               >
                 <ArrowUp size={16} />
               </button>
+              {desktopMode && onClose && (
+                <button
+                  type="button"
+                  data-testid="composer-close-btn"
+                  className="kb-chip"
+                  aria-label="Close composer"
+                  title="Close floating composer"
+                  onClick={onClose}
+                >
+                  <X size={13} />
+                </button>
+              )}
             </div>
           </div>
         </div>

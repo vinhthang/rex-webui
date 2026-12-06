@@ -19,6 +19,8 @@ const noopWasm: SnapshotWasmCodec = {
 function makeMockControl(): RexControlClient {
   return {
     terminalWrite: vi.fn().mockResolvedValue({ bytes_written: 0 }),
+    sendClientKey: vi.fn().mockResolvedValue({ handled: true }),
+    sendPaste: vi.fn().mockResolvedValue({}),
     dataConnect: vi.fn().mockReturnValue(new Promise(() => {})),
     terminalFormatVt: vi.fn().mockResolvedValue(''),
     terminalProcess: vi.fn().mockResolvedValue({ foreground: { pid: 100, name: 'bash' }, home: '/home/opc' }),
@@ -386,6 +388,218 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
     expect(screen.getByTestId('terminal-pane-block:m1')).toBeInTheDocument();
     expect(container.querySelector('.pane-header')).toBeNull();
     expect(screen.queryByTestId('pane-proc-cwd')).toBeNull();
+  });
+
+  it('forwards Shift+Enter and Alt+Enter via client.key without leaking CR, and routes multi-line paste via sendPaste', () => {
+    const ctrl = makeMockControl();
+    const { container } = render(
+      <TerminalPane
+        hostId="arm10"
+        sessionId="session:1"
+        blockId="block:1"
+        label="shell"
+        focused={true}
+        ownershipMode="owner"
+        control={ctrl}
+        wasm={noopWasm}
+        onFocus={vi.fn()}
+        onResizeFit={vi.fn()}
+      />,
+    );
+
+    const textarea = container.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement | null;
+    expect(textarea).not.toBeNull();
+
+    fireEvent.keyDown(textarea!, { key: 'Enter', code: 'Enter', shiftKey: true });
+    expect(ctrl.sendClientKey).toHaveBeenCalledWith(
+      'session:1',
+      'block:1',
+      expect.objectContaining({ key: 'enter', mods: 'shift', action: 'press' }),
+    );
+
+    fireEvent.keyDown(textarea!, { key: 'Enter', code: 'Enter', altKey: true });
+    expect(ctrl.sendClientKey).toHaveBeenCalledWith(
+      'session:1',
+      'block:1',
+      expect.objectContaining({ key: 'enter', mods: 'alt', action: 'press' }),
+    );
+    expect(ctrl.terminalWrite).not.toHaveBeenCalled();
+
+    const mount = container.querySelector('.xterm-mount') as HTMLDivElement | null;
+    expect(mount).not.toBeNull();
+    const pasteEv = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(pasteEv, 'clipboardData', {
+      value: { getData: (type: string) => (type === 'text/plain' ? 'first line\r\nsecond line' : '') },
+    });
+    mount!.dispatchEvent(pasteEv);
+    expect(pasteEv.defaultPrevented).toBe(true);
+    expect(ctrl.sendPaste).toHaveBeenCalledWith('session:1', 'block:1', 'first line\nsecond line');
+  });
+
+  it('inserts newline at cursor via composer-newline-btn and supports Desktop mode Enter-to-send / Shift+Enter newline', async () => {
+    const onKey = vi.fn();
+    const onWrite = vi.fn();
+    const onPaste = vi.fn(async () => {});
+    const onClose = vi.fn();
+
+    const { rerender } = render(
+      <MobileKeybar onClientKey={onKey} onWrite={onWrite} onPaste={onPaste} onNextPane={vi.fn()} />,
+    );
+
+    const composer = screen.getByTestId('mobile-composer-input') as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: 'first' } });
+    fireEvent.click(screen.getByTestId('composer-newline-btn'));
+    expect(composer.value).toBe('first\n');
+    expect(onWrite).not.toHaveBeenCalled();
+    expect(onPaste).not.toHaveBeenCalled();
+
+    fireEvent.change(composer, { target: { value: 'line 1\nline 2' } });
+    fireEvent.click(screen.getByTestId('mobile-composer-send'));
+    await vi.waitFor(() => expect(onPaste).toHaveBeenCalledWith('line 1\nline 2'));
+    await vi.waitFor(() => expect(onWrite).toHaveBeenCalledWith('\r'));
+
+    onWrite.mockClear();
+    onPaste.mockClear();
+    rerender(
+      <MobileKeybar
+        onClientKey={onKey}
+        onWrite={onWrite}
+        onPaste={onPaste}
+        onNextPane={vi.fn()}
+        desktopMode={true}
+        onClose={onClose}
+      />,
+    );
+
+    const desktopComposer = screen.getByTestId('mobile-composer-input') as HTMLTextAreaElement;
+    fireEvent.change(desktopComposer, { target: { value: 'hello' } });
+    fireEvent.keyDown(desktopComposer, { key: 'Enter', shiftKey: true });
+    expect(onWrite).not.toHaveBeenCalled();
+    expect(onPaste).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(desktopComposer, { key: 'Enter', shiftKey: false });
+    await vi.waitFor(() => expect(onWrite).toHaveBeenCalledWith('hello\r'));
+
+    fireEvent.click(screen.getByTestId('composer-close-btn'));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('toggles floating multi-line + voice composer from Desktop topbar and closes cleanly', async () => {
+    const wasmBytes = readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm'));
+    const origWidth = window.innerWidth;
+    const origHeight = window.innerHeight;
+    const origFetch = globalThis.fetch;
+    const origWs = globalThis.WebSocket;
+
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 });
+    window.history.replaceState({}, '', '/');
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/ghostsnp.wasm')) {
+        return {
+          ok: true,
+          arrayBuffer: async () => wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength),
+        } as unknown as Response;
+      }
+      if (url === '/api/hosts') {
+        return {
+          ok: true,
+          json: async () => ({
+            hosts: [
+              { id: 'arm10', label: 'arm10', arch: 'arm64', status: 'online', session_count: 1, sessions: [{ session_id: 'session:study', label: 'study' }] },
+            ],
+            attention: [],
+          }),
+        } as unknown as Response;
+      }
+      return { ok: false } as Response;
+    }) as unknown as typeof fetch;
+
+    const studyView = {
+      revision: 1,
+      session_id: 'session:study',
+      label: 'study',
+      active_window_id: 'win:1',
+      windows: [
+        {
+          window_id: 'win:1',
+          label: 'lab',
+          focused_block_id: 'block:1',
+          layers: [
+            {
+              layer_id: 'layer:1',
+              kind: 'tiled',
+              bounds: [0, 0, 1, 1],
+              layout: { rect: [0, 0, 1, 1], block_id: 'block:1' },
+              blocks: [{ block_id: 'block:1', label: 'shell' }],
+            },
+          ],
+        },
+      ],
+    };
+
+    class DesktopMockWs {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      readyState = 1;
+      constructor(public url: string) {
+        queueMicrotask(() => this.onopen?.());
+      }
+      send(raw: string) {
+        if (!this.url.endsWith('/control')) return;
+        const msg = JSON.parse(raw);
+        if (msg.type === 'hello') {
+          queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ type: 'welcome', api_revision: 31, client: { client_id: 'c:1' } }) }));
+          return;
+        }
+        if (msg.method === 'session.bootstrap') {
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                seq: 1,
+                payload: {
+                  client_id: 'c:1',
+                  attach_all: { sessions: [{ session_id: 'session:study', label: 'study' }] },
+                  selected_session: { session: { session_id: 'session:study', label: 'study' }, view: studyView },
+                },
+              }),
+            }),
+          );
+          return;
+        }
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ type: 'response', id: msg.id, seq: 2, payload: { records: [], ports: [] } }) }),
+        );
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = DesktopMockWs as unknown as typeof WebSocket;
+
+    try {
+      const { container } = render(<App />);
+      await vi.waitFor(() => expect(screen.getByTestId('desktop-composer-toggle')).toBeInTheDocument());
+      expect(screen.queryByTestId('mobile-composer-input')).toBeNull();
+
+      fireEvent.click(screen.getByTestId('desktop-composer-toggle'));
+      await vi.waitFor(() => expect(screen.getByTestId('mobile-composer-input')).toBeInTheDocument());
+      expect(container.querySelector('.desktop-floating-dock')).not.toBeNull();
+
+      fireEvent.click(screen.getByTestId('composer-close-btn'));
+      await vi.waitFor(() => expect(screen.queryByTestId('mobile-composer-input')).toBeNull());
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: origHeight });
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWs;
+    }
   });
 
   it('drives App mobile Home -> full-bleed Terminal -> keyboard-open visualViewport resize -> Home Back flow', async () => {
