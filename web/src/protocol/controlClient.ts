@@ -1,4 +1,12 @@
-import type { ClientKeyPayload, ListDirResult, SessionSummary, SessionView } from './types';
+import type {
+  ClientKeyPayload,
+  ListDirResult,
+  ProgramResumeRecord,
+  SessionSummary,
+  SessionView,
+  TerminalPortsResult,
+  TerminalProcessResult,
+} from './types';
 
 export interface ControlClientOptions {
   url: string;
@@ -55,7 +63,7 @@ export class RexControlClient {
             kind: 'app',
             platform: 'web',
             name: 'rex-webui',
-            version: '0.1.0',
+            version: '0.2.0',
           },
         };
         if (this.reconnectToken) {
@@ -270,6 +278,55 @@ export class RexControlClient {
     return this.call('block.close', { session_id: sessionId, block_id: blockId });
   }
 
+  closeWindow(sessionId: string, windowId: string): Promise<{ revision: number }> {
+    return this.call('session.close_window', { session_id: sessionId, window_id: windowId });
+  }
+
+  setWindowLabel(sessionId: string, windowId: string, label: string): Promise<{ revision: number }> {
+    return this.call('session.set_window_label', { session_id: sessionId, window_id: windowId, label });
+  }
+
+  setBlockLabel(sessionId: string, blockId: string, label: string): Promise<{ revision: number }> {
+    return this.call('session.set_block_label', { session_id: sessionId, block_id: blockId, label });
+  }
+
+  floatBlock(
+    sessionId: string,
+    blockId: string,
+    bounds: [number, number, number, number] = [0.12, 0.12, 0.76, 0.72],
+  ): Promise<{ layer_id: string | null; revision: number }> {
+    return this.call('session.float_block', { session_id: sessionId, block_id: blockId, bounds });
+  }
+
+  setLayerState(
+    sessionId: string,
+    layerId: string,
+    state: 'minimized' | 'normal',
+    focus = false,
+  ): Promise<{ revision: number }> {
+    return this.call('session.set_layer_state', { session_id: sessionId, layer_id: layerId, state, focus });
+  }
+
+  moveBlock(
+    sessionId: string,
+    blockId: string,
+    anchorBlockId: string,
+    direction: 'horizontal' | 'vertical' = 'horizontal',
+    side: 'before' | 'after' = 'after',
+  ): Promise<{ revision: number }> {
+    return this.call('session.move_block', {
+      session_id: sessionId,
+      block_id: blockId,
+      anchor_block_id: anchorBlockId,
+      direction,
+      side,
+    });
+  }
+
+  undoClose(): Promise<{ session_id?: string; window_id?: string; block_id?: string }> {
+    return this.call('client.undo_close', {});
+  }
+
   destroySession(sessionId: string): Promise<Record<string, unknown>> {
     return this.call('session.destroy', { session_id: sessionId });
   }
@@ -336,8 +393,9 @@ export class RexControlClient {
     });
     let combined = first.content || '';
     let id = first.id;
+    let eof = Boolean(first.eof);
     let offset = new TextEncoder().encode(combined).length;
-    while (id !== undefined && !first.eof) {
+    while (id !== undefined && !eof) {
       const chunk = await this.call<{ content: string; id?: number; eof?: boolean }>('com.superlogical.terminal.blob_read', {
         session_id: sessionId,
         block_id: blockId,
@@ -347,7 +405,8 @@ export class RexControlClient {
         combined += chunk.content;
         offset += new TextEncoder().encode(chunk.content).length;
       }
-      if (!chunk.id || chunk.eof || !chunk.content) break;
+      eof = Boolean(chunk.eof);
+      if (!chunk.id || eof || !chunk.content) break;
       id = chunk.id;
     }
     return combined;
@@ -395,6 +454,30 @@ export class RexControlClient {
 
   programStatus(sessionId: string, blockId: string): Promise<{ records: Array<any> }> {
     return this.call('com.superlogical.terminal.program_status', {
+      session_id: sessionId,
+      block_id: blockId,
+      args: {},
+    });
+  }
+
+  terminalProcess(sessionId: string, blockId: string): Promise<TerminalProcessResult> {
+    return this.call('com.superlogical.terminal.process', {
+      session_id: sessionId,
+      block_id: blockId,
+      args: {},
+    });
+  }
+
+  terminalPorts(sessionId: string, blockId: string): Promise<TerminalPortsResult> {
+    return this.call('com.superlogical.terminal.ports', {
+      session_id: sessionId,
+      block_id: blockId,
+      args: {},
+    });
+  }
+
+  programResumeRecords(sessionId: string, blockId: string): Promise<{ records: ProgramResumeRecord[] }> {
+    return this.call('com.superlogical.terminal.program_resume_records', {
       session_id: sessionId,
       block_id: blockId,
       args: {},

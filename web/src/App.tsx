@@ -1,19 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Bell,
   Columns2,
   FolderOpen,
   Layers,
   Maximize2,
   Menu,
+  Minus,
   Monitor,
   Plus,
+  RotateCcw,
   Rows2,
   Server,
   Smartphone,
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import { AgentInboxDrawer } from './components/AgentInboxDrawer';
+import { DiagnosticsDrawer } from './components/DiagnosticsDrawer';
 import { FileExplorerDrawer } from './components/FileExplorerDrawer';
 import { MobileKeybar } from './components/MobileKeybar';
 import { SplitStage } from './components/SplitStage';
@@ -26,17 +30,39 @@ import {
 import { loadSnapshotWasm, type SnapshotWasmCodec } from './protocol/snapshotWasm';
 import type {
   AttentionItem,
+  DiagnosticEvent,
   FleetSnapshot,
   HostSummary,
+  PaneMetadata,
   SessionSummary,
   SessionView,
   WindowView,
 } from './protocol/types';
 
+const FONT_STORAGE_KEY = 'rex-webui:font-size';
+const MIN_FONT = 10;
+const MAX_FONT = 22;
+
+function clampFontSize(n: number): number {
+  return Math.min(MAX_FONT, Math.max(MIN_FONT, n));
+}
+
+function readInitialFontSize(): number {
+  if (typeof window !== 'undefined') {
+    const saved = Number(window.localStorage?.getItem(FONT_STORAGE_KEY));
+    if (Number.isFinite(saved) && saved >= MIN_FONT && saved <= MAX_FONT) {
+      return saved;
+    }
+    if (window.innerWidth < 900) return 12;
+  }
+  return 13;
+}
+
 function collectBlockIds(win: WindowView | undefined): string[] {
   if (!win?.layers) return [];
   const ids: string[] = [];
   for (const layer of win.layers) {
+    if (layer.kind === 'floating' && layer.state === 'minimized') continue;
     for (const blk of layer.blocks ?? []) {
       if (blk.block_id) ids.push(blk.block_id);
     }
@@ -44,9 +70,22 @@ function collectBlockIds(win: WindowView | undefined): string[] {
   return ids;
 }
 
+function summarizeDiagnosticEvent(evType: string, payload: any): string {
+  if (evType === 'session_event') {
+    const ev = payload?.event;
+    if (ev?.type === 'block_event') {
+      const be = ev.payload;
+      return `${be?.name || 'block_event'} (${String(be?.block_id || '').slice(0, 14)})`;
+    }
+    return `${ev?.type || 'session_event'} (${String(payload?.session_id || '').slice(0, 14)})`;
+  }
+  return payload?.session_id ? `${evType} (${String(payload.session_id).slice(0, 14)})` : evType;
+}
+
 export function App() {
   const [fleet, setFleet] = useState<FleetSnapshot>({ hosts: [], attention: [] });
   const [localAttention, setLocalAttention] = useState<Record<string, AttentionItem>>({});
+  const [paneMetaByBlock, setPaneMetaByBlock] = useState<Record<string, PaneMetadata>>({});
   const [wasm, setWasm] = useState<SnapshotWasmCodec | null>(null);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -64,8 +103,13 @@ export function App() {
   );
   const [inboxOpen, setInboxOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [diagEvents, setDiagEvents] = useState<DiagnosticEvent[]>([]);
+  const [fontSize, setFontSize] = useState<number>(readInitialFontSize);
   const [newSessionName, setNewSessionName] = useState('');
   const [showNewSessionInput, setShowNewSessionInput] = useState(false);
+  const [editingWindowId, setEditingWindowId] = useState<string | null>(null);
+  const [draftWindowLabel, setDraftWindowLabel] = useState('');
 
   const controlRef = useRef<RexControlClient | null>(null);
   const coordRef = useRef<OwnershipCoordinator | null>(null);
@@ -74,6 +118,33 @@ export function App() {
 
   const ownershipMode = computeOwnershipAction(viewportWidth, mobileClaimed);
   const isMobile = viewportWidth < MOBILE_BREAKPOINT_PX;
+
+  useEffect(() => {
+    try {
+      window.localStorage?.setItem(FONT_STORAGE_KEY, String(fontSize));
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }, [fontSize]);
+
+  // Global font zoom shortcuts (Cmd/Ctrl + = / - / 0)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      if (e.key === '=' || e.key === '+') {
+        e.preventDefault();
+        setFontSize((s) => clampFontSize(s + 1));
+      } else if (e.key === '-') {
+        e.preventDefault();
+        setFontSize((s) => clampFontSize(s - 1));
+      } else if (e.key === '0') {
+        e.preventDefault();
+        setFontSize(isMobile ? 12 : 13);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isMobile]);
 
   // Load ghostsnp.wasm once
   useEffect(() => {
@@ -197,6 +268,8 @@ export function App() {
     setSessions([]);
     setActiveSessionId(null);
     setSessionView(null);
+    setPaneMetaByBlock({});
+    setDiagEvents([]);
     setErrorBanner(null);
 
     const wsBase = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
@@ -212,7 +285,16 @@ export function App() {
           setErrorBanner(null);
         }
       },
-      onEvent: (evType, payload) => {
+      onEvent: (evType, payload, seq) => {
+        setDiagEvents((prev) => {
+          const at = new Date().toLocaleTimeString([], { hour12: false });
+          const next = [
+            { seq, at, eventType: evType || 'event', summary: summarizeDiagnosticEvent(evType || 'event', payload) },
+            ...prev,
+          ];
+          return next.slice(0, 40);
+        });
+
         if (evType === 'session_created' && payload?.session) {
           setSessions((prev) => {
             if (prev.some((s) => s.session_id === payload.session.session_id)) return prev;
@@ -236,39 +318,102 @@ export function App() {
               }
               return curSid;
             });
-          } else if (evName === 'block_event' && payload.event?.payload?.name === 'program_status_changed') {
+          } else if (evName === 'block_event' && payload.event?.payload) {
             const be = payload.event.payload;
-            const recId = be.payload?.id ?? '';
-            const r = be.payload?.record;
-            const key = `${selectedHostId}|${be.block_id}|${recId}`;
-            if (r?.state) {
-              setLocalAttention((prev) => ({
-                ...prev,
-                [key]: {
-                  key,
-                  host_id: selectedHostId,
-                  host_label: selectedHostId,
-                  session_id: payload.session_id,
-                  block_id: be.block_id,
-                  state: r.state,
-                  kind: r.kind,
-                  app: r.effective_app || r.app,
-                  title: r.title,
-                  msg: r.msg,
-                  updated_at: r.updated_at,
-                },
-              }));
+            const bid = String(be.block_id || '');
+            const bName = be.name;
+            const bp = be.payload;
+
+            if (bName === 'process_changed' && bid) {
+              setPaneMetaByBlock((prev) => {
+                const cur = prev[bid] ?? { ports: [], resumeRecords: [] };
+                return {
+                  ...prev,
+                  [bid]: {
+                    ...cur,
+                    foregroundName: bp?.foreground?.name ?? cur.foregroundName,
+                    cwd: bp?.foreground?.cwd ?? cur.cwd,
+                  },
+                };
+              });
+            } else if (bName === 'pwd_changed' && bid) {
+              setPaneMetaByBlock((prev) => {
+                const cur = prev[bid] ?? { ports: [], resumeRecords: [] };
+                return {
+                  ...prev,
+                  [bid]: { ...cur, cwd: bp?.pwd ?? cur.cwd },
+                };
+              });
+            } else if (bName === 'title_changed' && bid) {
+              setPaneMetaByBlock((prev) => {
+                const cur = prev[bid] ?? { ports: [], resumeRecords: [] };
+                return {
+                  ...prev,
+                  [bid]: {
+                    ...cur,
+                    title: bp?.title ?? cur.title,
+                    foregroundName: bp?.owner?.name ?? cur.foregroundName,
+                  },
+                };
+              });
+            } else if (bName === 'ports_changed' && bid) {
+              setPaneMetaByBlock((prev) => {
+                const cur = prev[bid] ?? { ports: [], resumeRecords: [] };
+                return {
+                  ...prev,
+                  [bid]: { ...cur, ports: Array.isArray(bp?.ports) ? bp.ports : [] },
+                };
+              });
+            } else if (bName === 'program_resume_changed' && bid) {
+              setPaneMetaByBlock((prev) => {
+                const cur = prev[bid] ?? { ports: [], resumeRecords: [] };
+                return {
+                  ...prev,
+                  [bid]: { ...cur, resumeRecords: Array.isArray(bp?.records) ? bp.records : [] },
+                };
+              });
+            } else if (bName === 'program_status_changed') {
+              const recId = bp?.id ?? '';
+              const r = bp?.record;
+              const key = `${selectedHostId}|${bid}|${recId}`;
+              if (r?.state) {
+                setLocalAttention((prev) => ({
+                  ...prev,
+                  [key]: {
+                    key,
+                    host_id: selectedHostId,
+                    host_label: selectedHostId,
+                    session_id: payload.session_id,
+                    block_id: bid,
+                    state: r.state,
+                    kind: r.kind,
+                    app: r.effective_app || r.app,
+                    title: r.title,
+                    msg: r.msg,
+                    updated_at: r.updated_at,
+                  },
+                }));
+              }
+            } else if (bName === 'program_status_removed') {
+              const ids: string[] = [];
+              if (bp?.id) ids.push(String(bp.id));
+              if (Array.isArray(bp?.ids)) {
+                for (const id of bp.ids) ids.push(String(id));
+              }
+              if (ids.length === 0) ids.push('');
+              setLocalAttention((prev) => {
+                let mutated = false;
+                const next = { ...prev };
+                for (const id of ids) {
+                  const key = `${selectedHostId}|${bid}|${id}`;
+                  if (key in next) {
+                    delete next[key];
+                    mutated = true;
+                  }
+                }
+                return mutated ? next : prev;
+              });
             }
-          } else if (evName === 'block_event' && payload.event?.payload?.name === 'program_status_removed') {
-            const be = payload.event.payload;
-            const recId = be.payload?.id ?? '';
-            const key = `${selectedHostId}|${be.block_id}|${recId}`;
-            setLocalAttention((prev) => {
-              if (!(key in prev)) return prev;
-              const next = { ...prev };
-              delete next[key];
-              return next;
-            });
           }
         }
       },
@@ -328,6 +473,10 @@ export function App() {
   const activeBlockIds = useMemo(() => collectBlockIds(activeWindow), [activeWindow]);
   const focusedBlockId = activeWindow?.focused_block_id ?? activeBlockIds[0] ?? null;
 
+  const stashedLayers = useMemo(() => {
+    return (activeWindow?.layers ?? []).filter((l) => l.kind === 'floating' && l.state === 'minimized');
+  }, [activeWindow]);
+
   // Sync resize ownership cleanly across desktop <-> mobile breakpoint or Claim Size toggle
   useEffect(() => {
     const coord = coordRef.current;
@@ -356,6 +505,12 @@ export function App() {
   ).length;
 
   const activeHost: HostSummary | undefined = fleet.hosts.find((h) => h.id === selectedHostId);
+
+  const toggleDrawer = (target: 'inbox' | 'files' | 'diagnostics') => {
+    setInboxOpen(target === 'inbox' ? (v) => !v : false);
+    setFilesOpen(target === 'files' ? (v) => !v : false);
+    setDiagnosticsOpen(target === 'diagnostics' ? (v) => !v : false);
+  };
 
   const handleCreateSession = async () => {
     const ctrl = controlRef.current;
@@ -390,11 +545,53 @@ export function App() {
     await refreshView(activeSessionId);
   };
 
-  const handleZoom = async () => {
+  const handleZoom = async (targetBlockId?: string) => {
     const ctrl = controlRef.current;
-    if (!ctrl || !activeSessionId || !focusedBlockId) return;
-    await ctrl.zoomBlock(activeSessionId, focusedBlockId);
+    const bid = targetBlockId ?? focusedBlockId;
+    if (!ctrl || !activeSessionId || !bid) return;
+    await ctrl.zoomBlock(activeSessionId, bid);
     await refreshView(activeSessionId);
+  };
+
+  const handleStashBlock = async (blockId: string, layerKind: 'tiled' | 'floating', layerId: string) => {
+    const ctrl = controlRef.current;
+    if (!ctrl || !activeSessionId) return;
+    try {
+      if (layerKind === 'floating') {
+        await ctrl.setLayerState(activeSessionId, layerId, 'minimized', false);
+      } else {
+        const res = await ctrl.floatBlock(activeSessionId, blockId);
+        if (res.layer_id) {
+          await ctrl.setLayerState(activeSessionId, res.layer_id, 'minimized', false);
+        }
+      }
+      await refreshView(activeSessionId);
+    } catch (err) {
+      setErrorBanner(`Stash failed: ${(err as Error).message}`);
+    }
+  };
+
+  const handleDockBlock = async (blockId: string, anchorBlockId: string) => {
+    const ctrl = controlRef.current;
+    if (!ctrl || !activeSessionId) return;
+    await ctrl.moveBlock(activeSessionId, blockId, anchorBlockId, 'horizontal', 'after');
+    await refreshView(activeSessionId);
+  };
+
+  const handleUndoClose = async () => {
+    const ctrl = controlRef.current;
+    if (!ctrl) return;
+    try {
+      const res = await ctrl.undoClose();
+      const list = await ctrl.listSessions();
+      setSessions(list.sessions ?? []);
+      const targetSid = res.session_id || activeSessionId;
+      if (targetSid) {
+        await refreshView(targetSid);
+      }
+    } catch (err) {
+      setErrorBanner(`Undo close: ${(err as Error).message}`);
+    }
   };
 
   const handleResizeFit = (blockId: string, cols: number, rows: number) => {
@@ -425,6 +622,14 @@ export function App() {
     void ctrl.focusBlock(activeSessionId, next).then(() => refreshView(activeSessionId));
   };
 
+  const commitWindowRename = (windowId: string, prevLabel: string) => {
+    setEditingWindowId(null);
+    const trimmed = draftWindowLabel.trim();
+    if (trimmed && trimmed !== prevLabel && controlRef.current && activeSessionId) {
+      void controlRef.current.setWindowLabel(activeSessionId, windowId, trimmed).then(() => refreshView(activeSessionId));
+    }
+  };
+
   return (
     <div className={`app-shell ${isMobile ? 'is-mobile' : 'is-desktop'}`}>
       <header className="topbar">
@@ -445,6 +650,23 @@ export function App() {
           <span className={`host-pill status-${activeHost?.status || 'connecting'}`} data-testid="active-host-badge">
             {selectedHostId || 'no-host'} · {controlStatus}
           </span>
+          {sessions.length > 0 && (
+            <select
+              className="topbar-session-select"
+              data-testid="topbar-session-select"
+              aria-label="Switch session"
+              value={activeSessionId || ''}
+              onChange={(e) => {
+                if (e.target.value) void switchSession(e.target.value);
+              }}
+            >
+              {sessions.map((s) => (
+                <option key={s.session_id} value={s.session_id}>
+                  {s.label || s.session_id.slice(0, 12)}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         <div className="topbar-actions">
@@ -465,6 +687,28 @@ export function App() {
               <button type="button" className="btn-sm" onClick={() => void handleZoom()} title="Toggle pane zoom">
                 <Maximize2 size={13} />
               </button>
+              <button type="button" className="btn-sm" onClick={() => void handleUndoClose()} title="Undo last close">
+                <RotateCcw size={13} />
+              </button>
+              <div className="font-ctrl" title="Terminal font size (Ctrl/Cmd +/-)">
+                <button
+                  type="button"
+                  className="btn-xs"
+                  aria-label="Decrease font size"
+                  onClick={() => setFontSize((s) => clampFontSize(s - 1))}
+                >
+                  <Minus size={11} />
+                </button>
+                <span className="font-size-readout">{fontSize}px</span>
+                <button
+                  type="button"
+                  className="btn-xs"
+                  aria-label="Increase font size"
+                  onClick={() => setFontSize((s) => clampFontSize(s + 1))}
+                >
+                  <Plus size={11} />
+                </button>
+              </div>
             </>
           )}
 
@@ -499,12 +743,9 @@ export function App() {
 
           <button
             type="button"
-            className="btn-sm"
+            className={`btn-sm ${inboxOpen ? 'btn-active' : ''}`}
             data-testid="inbox-toggle"
-            onClick={() => {
-              setInboxOpen((v) => !v);
-              setFilesOpen(false);
-            }}
+            onClick={() => toggleDrawer('inbox')}
           >
             <Bell size={13} />
             <span>Inbox</span>
@@ -513,15 +754,23 @@ export function App() {
 
           <button
             type="button"
-            className="btn-sm"
+            className={`btn-sm ${filesOpen ? 'btn-active' : ''}`}
             data-testid="files-toggle"
-            onClick={() => {
-              setFilesOpen((v) => !v);
-              setInboxOpen(false);
-            }}
+            onClick={() => toggleDrawer('files')}
           >
             <FolderOpen size={13} />
             {!isMobile && <span>Files</span>}
+          </button>
+
+          <button
+            type="button"
+            className={`btn-sm ${diagnosticsOpen ? 'btn-active' : ''}`}
+            data-testid="diagnostics-toggle"
+            title="Toggle protocol & connection diagnostics (default off)"
+            onClick={() => toggleDrawer('diagnostics')}
+          >
+            <Activity size={13} />
+            {!isMobile && <span>Diag</span>}
           </button>
         </div>
       </header>
@@ -606,22 +855,102 @@ export function App() {
 
           {sessionView?.windows && sessionView.windows.length > 0 && (
             <div className="window-tabs">
-              {sessionView.windows.map((w, idx) => (
+              <div className="window-tabs-left">
+                {sessionView.windows.map((w, idx) => {
+                  const winLabel = w.label || `Window ${idx + 1}`;
+                  const isActive = w.window_id === activeWindow?.window_id;
+                  return (
+                    <div key={w.window_id} className={`win-tab-wrap ${isActive ? 'active' : ''}`}>
+                      {editingWindowId === w.window_id ? (
+                        <input
+                          type="text"
+                          className="inline-rename-input"
+                          value={draftWindowLabel}
+                          autoFocus
+                          onChange={(e) => setDraftWindowLabel(e.target.value)}
+                          onBlur={() => commitWindowRename(w.window_id, winLabel)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') commitWindowRename(w.window_id, winLabel);
+                            if (e.key === 'Escape') setEditingWindowId(null);
+                          }}
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          className={`win-tab ${isActive ? 'active' : ''}`}
+                          onClick={() => {
+                            if (controlRef.current && activeSessionId) {
+                              void controlRef.current.focusWindow(activeSessionId, w.window_id).then(() =>
+                                refreshView(activeSessionId),
+                              );
+                            }
+                          }}
+                          onDoubleClick={() => {
+                            setDraftWindowLabel(winLabel);
+                            setEditingWindowId(w.window_id);
+                          }}
+                          title="Double-click to rename window"
+                        >
+                          {winLabel}
+                        </button>
+                      )}
+                      {sessionView.windows && sessionView.windows.length > 1 && (
+                        <button
+                          type="button"
+                          className="win-tab-close"
+                          title="Close window"
+                          aria-label={`Close ${winLabel}`}
+                          onClick={() => {
+                            if (controlRef.current && activeSessionId) {
+                              void controlRef.current
+                                .closeWindow(activeSessionId, w.window_id)
+                                .then(() => refreshView(activeSessionId));
+                            }
+                          }}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
                 <button
-                  key={w.window_id}
                   type="button"
-                  className={`win-tab ${w.window_id === activeWindow?.window_id ? 'active' : ''}`}
-                  onClick={() => {
-                    if (controlRef.current && activeSessionId) {
-                      void controlRef.current.focusWindow(activeSessionId, w.window_id).then(() =>
-                        refreshView(activeSessionId),
-                      );
-                    }
-                  }}
+                  className="btn-xs win-add-btn"
+                  title="New window"
+                  aria-label="Add window"
+                  onClick={() => void handleNewWindow()}
                 >
-                  {w.label || `Window ${idx + 1}`}
+                  <Plus size={12} />
                 </button>
-              ))}
+              </div>
+
+              {stashedLayers.length > 0 && (
+                <div className="stashed-tray" data-testid="stashed-panes-tray">
+                  <span className="stashed-label">Stashed:</span>
+                  {stashedLayers.map((layer) => {
+                    const firstBlk = layer.blocks?.[0];
+                    const title = firstBlk?.label || layer.layer_id.slice(0, 10);
+                    return (
+                      <button
+                        key={layer.layer_id}
+                        type="button"
+                        className="stashed-pill"
+                        title={`Restore pane ${title}`}
+                        onClick={() => {
+                          if (controlRef.current && activeSessionId) {
+                            void controlRef.current
+                              .setLayerState(activeSessionId, layer.layer_id, 'normal', true)
+                              .then(() => refreshView(activeSessionId));
+                          }
+                        }}
+                      >
+                        <span>{title}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -634,6 +963,8 @@ export function App() {
               ownershipMode={ownershipMode}
               control={controlRef.current}
               wasm={wasm}
+              fontSize={fontSize}
+              paneMetaMap={paneMetaByBlock}
               onFocusBlock={(bid) => {
                 if (controlRef.current && activeSessionId) {
                   void controlRef.current.focusBlock(activeSessionId, bid).then(() => refreshView(activeSessionId));
@@ -648,6 +979,16 @@ export function App() {
               onCloseBlock={(bid) => {
                 if (controlRef.current && activeSessionId) {
                   void controlRef.current.closeBlock(activeSessionId, bid).then(() => refreshView(activeSessionId));
+                }
+              }}
+              onStashBlock={(bid, kind, lid) => void handleStashBlock(bid, kind, lid)}
+              onDockBlock={(bid, anchorId) => void handleDockBlock(bid, anchorId)}
+              onZoomBlock={(bid) => void handleZoom(bid)}
+              onRenameBlock={(bid, nextLabel) => {
+                if (controlRef.current && activeSessionId) {
+                  void controlRef.current
+                    .setBlockLabel(activeSessionId, bid, nextLabel)
+                    .then(() => refreshView(activeSessionId));
                 }
               }}
             />
@@ -679,6 +1020,19 @@ export function App() {
           blockId={focusedBlockId}
           control={controlRef.current}
           onClose={() => setFilesOpen(false)}
+        />
+        <DiagnosticsDrawer
+          open={diagnosticsOpen}
+          hostId={selectedHostId}
+          sessionId={activeSessionId}
+          clientId={controlRef.current?.clientId ?? null}
+          lastSeq={controlRef.current?.lastSeq ?? 0}
+          apiRevision={activeHost?.api_revision}
+          ownershipMode={ownershipMode}
+          wasmReady={Boolean(wasm)}
+          events={diagEvents}
+          onClear={() => setDiagEvents([])}
+          onClose={() => setDiagnosticsOpen(false)}
         />
       </div>
     </div>

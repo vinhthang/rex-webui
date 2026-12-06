@@ -227,7 +227,7 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error 
 			"kind":     "app",
 			"platform": "web",
 			"name":     "rex-webui-hub",
-			"version":  "0.1.0",
+			"version":  "0.2.0",
 			"label":    "hub-" + spec.ID,
 		},
 	}
@@ -370,8 +370,9 @@ func (h *Hub) handleEvent(spec config.HostSpec, rawPayload json.RawMessage) {
 				CreatorName string `json:"creator_name"`
 				Name        string `json:"name"`
 				Payload     struct {
-					ID     string `json:"id"`
-					Reason string `json:"reason"`
+					ID     string   `json:"id"`
+					IDs    []string `json:"ids"`
+					Reason string   `json:"reason"`
 					Record struct {
 						ID           string `json:"id"`
 						State        string `json:"state"`
@@ -412,10 +413,25 @@ func (h *Hub) handleEvent(spec config.HostSpec, rawPayload json.RawMessage) {
 						changed = true
 					}
 				case "program_status_removed":
+					ids := make([]string, 0, 1+len(be.Payload.IDs))
+					if be.Payload.ID != "" {
+						ids = append(ids, be.Payload.ID)
+					}
+					for _, id := range be.Payload.IDs {
+						if id != "" {
+							ids = append(ids, id)
+						}
+					}
+					if len(ids) == 0 {
+						ids = append(ids, "")
+					}
 					h.mu.Lock()
-					if _, exists := h.attention[key]; exists {
-						delete(h.attention, key)
-						changed = true
+					for _, id := range ids {
+						removeKey := spec.ID + "|" + be.BlockID + "|" + id
+						if _, exists := h.attention[removeKey]; exists {
+							delete(h.attention, removeKey)
+							changed = true
+						}
 					}
 					h.mu.Unlock()
 				}

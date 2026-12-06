@@ -45,7 +45,7 @@ describe('RexControlClient', () => {
     await vi.waitFor(() => expect(ws.sent).toHaveLength(1));
 
     const hello = JSON.parse(ws.sent[0]);
-    expect(hello).toMatchObject({ type: 'hello', api_revision: 31 });
+    expect(hello).toMatchObject({ type: 'hello', api_revision: 31, client: { version: '0.2.0' } });
     expect(ws.protocols).toBe('rex.control.v1');
 
     ws.emitServer({
@@ -153,6 +153,84 @@ describe('RexControlClient', () => {
       error: { code: 'session_not_found', message: 'missing', status: 404 },
     });
     await expect(errP).rejects.toThrow('session_not_found: missing');
+    client.close();
+  });
+
+  it('calls window/layer stash, rename, undo_close, and terminal metadata RPCs', async () => {
+    FakeWebSocket.instances = [];
+    const client = new RexControlClient({
+      url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+      WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+    });
+    const connectP = client.connect();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0];
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(1));
+    ws.emitServer({ type: 'welcome', api_revision: 31, client: { resumed: false, reconnect_token: 't' } });
+    await connectP;
+
+    const checks: Array<{ call: () => Promise<unknown>; method: string; expectedPayload: Record<string, unknown>; reply: Record<string, unknown> }> = [
+      {
+        call: () => client.floatBlock('session:1', 'block:1'),
+        method: 'session.float_block',
+        expectedPayload: { session_id: 'session:1', block_id: 'block:1', bounds: [0.12, 0.12, 0.76, 0.72] },
+        reply: { layer_id: 'layer:f1', revision: 2 },
+      },
+      {
+        call: () => client.setLayerState('session:1', 'layer:f1', 'minimized', false),
+        method: 'session.set_layer_state',
+        expectedPayload: { session_id: 'session:1', layer_id: 'layer:f1', state: 'minimized', focus: false },
+        reply: { revision: 3 },
+      },
+      {
+        call: () => client.setBlockLabel('session:1', 'block:1', 'api'),
+        method: 'session.set_block_label',
+        expectedPayload: { session_id: 'session:1', block_id: 'block:1', label: 'api' },
+        reply: { revision: 4 },
+      },
+      {
+        call: () => client.setWindowLabel('session:1', 'win:1', 'prod'),
+        method: 'session.set_window_label',
+        expectedPayload: { session_id: 'session:1', window_id: 'win:1', label: 'prod' },
+        reply: { revision: 5 },
+      },
+      {
+        call: () => client.undoClose(),
+        method: 'client.undo_close',
+        expectedPayload: {},
+        reply: { session_id: 'session:1' },
+      },
+      {
+        call: () => client.terminalProcess('session:1', 'block:1'),
+        method: 'com.superlogical.terminal.process',
+        expectedPayload: { session_id: 'session:1', block_id: 'block:1', args: {} },
+        reply: { foreground: { pid: 10, name: 'bash' }, home: '/home/opc' },
+      },
+      {
+        call: () => client.terminalPorts('session:1', 'block:1'),
+        method: 'com.superlogical.terminal.ports',
+        expectedPayload: { session_id: 'session:1', block_id: 'block:1', args: {} },
+        reply: { status: 'ok', ports: [{ port: 8767, protocol: 'tcp' }] },
+      },
+      {
+        call: () => client.programResumeRecords('session:1', 'block:1'),
+        method: 'com.superlogical.terminal.program_resume_records',
+        expectedPayload: { session_id: 'session:1', block_id: 'block:1', args: {} },
+        reply: { records: [{ program: 'agy', chosen: true, trusted: true, command: ['agy', '-c'] }] },
+      },
+    ];
+
+    for (let i = 0; i < checks.length; i++) {
+      const c = checks[i];
+      const promise = c.call();
+      await vi.waitFor(() => expect(ws.sent).toHaveLength(2 + i));
+      const req = JSON.parse(ws.sent[1 + i]);
+      expect(req.method).toBe(c.method);
+      expect(req.payload).toEqual(c.expectedPayload);
+      ws.emitServer({ type: 'response', id: req.id, seq: 1 + i, payload: c.reply });
+      await expect(promise).resolves.toEqual(c.reply);
+    }
+
     client.close();
   });
 });

@@ -2,7 +2,7 @@ import { useRef } from 'react';
 import type { RexControlClient } from '../protocol/controlClient';
 import type { OwnershipMode } from '../protocol/ownership';
 import type { SnapshotWasmCodec } from '../protocol/snapshotWasm';
-import type { LayerView, LayoutNode, WindowView } from '../protocol/types';
+import type { LayerView, LayoutNode, PaneMetadata, WindowView } from '../protocol/types';
 import { TerminalPane } from './TerminalPane';
 
 export interface SplitStageProps {
@@ -12,10 +12,16 @@ export interface SplitStageProps {
   ownershipMode: OwnershipMode;
   control: RexControlClient;
   wasm: SnapshotWasmCodec;
+  fontSize?: number;
+  paneMetaMap?: Record<string, PaneMetadata>;
   onFocusBlock: (blockId: string) => void;
   onResizeFit: (blockId: string, cols: number, rows: number) => void;
   onResizeSplit: (direction: 'horizontal' | 'vertical', beforeId: string, afterId: string, ratio: number) => void;
   onCloseBlock: (blockId: string) => void;
+  onStashBlock?: (blockId: string, layerKind: 'tiled' | 'floating', layerId: string) => void;
+  onDockBlock?: (blockId: string, anchorBlockId: string) => void;
+  onZoomBlock?: (blockId: string) => void;
+  onRenameBlock?: (blockId: string, label: string) => void;
 }
 
 function firstBlockId(node: LayoutNode | null | undefined): string | null {
@@ -35,43 +41,69 @@ function lastBlockId(node: LayoutNode | null | undefined): string | null {
 function LayoutTree({
   node,
   layer,
-  windowView,
-  hostId,
-  sessionId,
-  ownershipMode,
-  control,
-  wasm,
-  onFocusBlock,
-  onResizeFit,
-  onResizeSplit,
-  onCloseBlock,
+  canStash,
+  anchorTiledBlockId,
+  ...stageProps
 }: {
   node: LayoutNode;
   layer: LayerView;
+  canStash: boolean;
+  anchorTiledBlockId: string | null;
 } & SplitStageProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const {
+    hostId,
+    sessionId,
+    windowView,
+    ownershipMode,
+    control,
+    wasm,
+    fontSize,
+    paneMetaMap,
+    onFocusBlock,
+    onResizeFit,
+    onResizeSplit,
+    onCloseBlock,
+    onStashBlock,
+    onDockBlock,
+    onZoomBlock,
+    onRenameBlock,
+  } = stageProps;
 
   if (node.block_id) {
-    const blk = layer.blocks?.find((b) => b.block_id === node.block_id);
+    const bid = node.block_id;
+    const blk = layer.blocks?.find((b) => b.block_id === bid);
     const zoomedId = windowView.zoomed_block_id || windowView.tiled_zoomed_block_id;
-    const isHiddenByZoom = Boolean(zoomedId && zoomedId !== node.block_id && layer.kind === 'tiled');
+    const isHiddenByZoom = Boolean(zoomedId && zoomedId !== bid && layer.kind === 'tiled');
     if (isHiddenByZoom) return null;
 
     return (
       <div className="layout-leaf" style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
         <TerminalPane
-          key={`${hostId}-${sessionId}-${node.block_id}`}
+          key={`${hostId}-${sessionId}-${bid}`}
           hostId={hostId}
           sessionId={sessionId}
-          blockId={node.block_id}
+          blockId={bid}
           label={blk?.label}
-          focused={windowView.focused_block_id === node.block_id}
+          focused={windowView.focused_block_id === bid}
           ownershipMode={ownershipMode}
           control={control}
           wasm={wasm}
-          onFocus={() => onFocusBlock(node.block_id!)}
-          onResizeFit={(cols, rows) => onResizeFit(node.block_id!, cols, rows)}
-          onCloseBlock={() => onCloseBlock(node.block_id!)}
+          fontSize={fontSize}
+          metadata={paneMetaMap?.[bid]}
+          canStash={canStash}
+          layerKind={layer.kind}
+          onFocus={() => onFocusBlock(bid)}
+          onResizeFit={(cols, rows) => onResizeFit(bid, cols, rows)}
+          onCloseBlock={() => onCloseBlock(bid)}
+          onStashBlock={onStashBlock ? () => onStashBlock(bid, layer.kind, layer.layer_id) : undefined}
+          onDockBlock={
+            layer.kind === 'floating' && anchorTiledBlockId && anchorTiledBlockId !== bid && onDockBlock
+              ? () => onDockBlock(bid, anchorTiledBlockId)
+              : undefined
+          }
+          onZoomBlock={onZoomBlock ? () => onZoomBlock(bid) : undefined}
+          onRenameBlock={onRenameBlock ? (nextLabel) => onRenameBlock(bid, nextLabel) : undefined}
         />
       </div>
     );
@@ -113,18 +145,11 @@ function LayoutTree({
     >
       <div style={{ flex: ratio, display: 'flex', minWidth: 0, minHeight: 0 }}>
         <LayoutTree
+          {...stageProps}
           node={before}
           layer={layer}
-          hostId={hostId}
-          sessionId={sessionId}
-          windowView={windowView}
-          ownershipMode={ownershipMode}
-          control={control}
-          wasm={wasm}
-          onFocusBlock={onFocusBlock}
-          onResizeFit={onResizeFit}
-          onResizeSplit={onResizeSplit}
-          onCloseBlock={onCloseBlock}
+          canStash={canStash}
+          anchorTiledBlockId={anchorTiledBlockId}
         />
       </div>
       <div
@@ -135,18 +160,11 @@ function LayoutTree({
       />
       <div style={{ flex: 1 - ratio, display: 'flex', minWidth: 0, minHeight: 0 }}>
         <LayoutTree
+          {...stageProps}
           node={after}
           layer={layer}
-          hostId={hostId}
-          sessionId={sessionId}
-          windowView={windowView}
-          ownershipMode={ownershipMode}
-          control={control}
-          wasm={wasm}
-          onFocusBlock={onFocusBlock}
-          onResizeFit={onResizeFit}
-          onResizeSplit={onResizeSplit}
-          onCloseBlock={onCloseBlock}
+          canStash={canStash}
+          anchorTiledBlockId={anchorTiledBlockId}
         />
       </div>
     </div>
@@ -159,7 +177,14 @@ export function SplitStage(props: SplitStageProps) {
   const floating = layers.filter((l) => l.kind === 'floating' && l.state !== 'minimized');
   const zoomedId = props.windowView.zoomed_block_id || props.windowView.tiled_zoomed_block_id;
 
-  // If a tiled block is zoomed cleanly render just that leaf
+  let visibleBlockCount = 0;
+  for (const layer of layers) {
+    if (layer.kind === 'floating' && layer.state === 'minimized') continue;
+    visibleBlockCount += layer.blocks?.length ?? 0;
+  }
+  const canStash = visibleBlockCount > 1;
+  const anchorTiledBlockId = tiled?.blocks?.[0]?.block_id ?? null;
+
   const renderLayerContent = (layer: LayerView) => {
     if (!layer.layout) return null;
     if (zoomedId && layer.blocks?.some((b) => b.block_id === zoomedId)) {
@@ -174,18 +199,37 @@ export function SplitStage(props: SplitStageProps) {
           ownershipMode={props.ownershipMode}
           control={props.control}
           wasm={props.wasm}
+          fontSize={props.fontSize}
+          metadata={props.paneMetaMap?.[zoomedId]}
+          canStash={canStash}
+          layerKind={layer.kind}
           onFocus={() => props.onFocusBlock(zoomedId)}
           onResizeFit={(cols, rows) => props.onResizeFit(zoomedId, cols, rows)}
           onCloseBlock={() => props.onCloseBlock(zoomedId)}
+          onStashBlock={
+            props.onStashBlock ? () => props.onStashBlock!(zoomedId, layer.kind, layer.layer_id) : undefined
+          }
+          onZoomBlock={props.onZoomBlock ? () => props.onZoomBlock!(zoomedId) : undefined}
+          onRenameBlock={
+            props.onRenameBlock ? (nextLabel) => props.onRenameBlock!(zoomedId, nextLabel) : undefined
+          }
         />
       );
     }
-    return <LayoutTree {...props} node={layer.layout} layer={layer} />;
+    return (
+      <LayoutTree
+        {...props}
+        node={layer.layout}
+        layer={layer}
+        canStash={canStash}
+        anchorTiledBlockId={anchorTiledBlockId}
+      />
+    );
   };
 
   return (
     <div className="split-stage" data-testid="split-stage">
-      {tiled && <div className="tiled-layer">{renderLayerContent(tiled)}</div>}
+      {tiled && tiled.layout && <div className="tiled-layer">{renderLayerContent(tiled)}</div>}
       {floating.map((layer) => {
         const [x, y, w, h] = layer.bounds;
         return (

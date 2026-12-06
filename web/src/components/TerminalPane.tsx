@@ -1,14 +1,32 @@
 import { useEffect, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
+import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
+import {
+  ChevronDown,
+  ChevronUp,
+  Columns2,
+  Maximize2,
+  Minimize2,
+  RotateCcw,
+  Search,
+  X,
+} from 'lucide-react';
 import type { RexControlClient } from '../protocol/controlClient';
 import { RexTerminalDataStream } from '../protocol/dataStream';
 import { uploadRexFileBatch } from '../protocol/bytesTransfer';
 import type { OwnershipMode } from '../protocol/ownership';
+import {
+  formatShortCwd,
+  selectTrustedResumeCommand,
+  toXtermTheme,
+} from '../protocol/paneMetadata';
 import type { SnapshotWasmCodec } from '../protocol/snapshotWasm';
+import type { PaneMetadata } from '../protocol/types';
+import { installPassiveQuerySinks } from '../protocol/vtInputFilter';
 
 export interface TerminalPaneProps {
   hostId: string;
@@ -19,9 +37,17 @@ export interface TerminalPaneProps {
   ownershipMode: OwnershipMode;
   control: RexControlClient;
   wasm: SnapshotWasmCodec;
+  metadata?: PaneMetadata;
+  fontSize?: number;
+  canStash?: boolean;
+  layerKind?: 'tiled' | 'floating';
   onFocus: () => void;
   onResizeFit: (cols: number, rows: number, cw?: number, ch?: number) => void;
   onCloseBlock?: () => void;
+  onStashBlock?: () => void;
+  onDockBlock?: () => void;
+  onZoomBlock?: () => void;
+  onRenameBlock?: (label: string) => void;
 }
 
 export function TerminalPane({
@@ -33,29 +59,49 @@ export function TerminalPane({
   ownershipMode,
   control,
   wasm,
+  metadata,
+  fontSize,
+  canStash = false,
+  layerKind = 'tiled',
   onFocus,
   onResizeFit,
   onCloseBlock,
+  onStashBlock,
+  onDockBlock,
+  onZoomBlock,
+  onRenameBlock,
 }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const searchAddonRef = useRef<SearchAddon | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const ownershipRef = useRef<OwnershipMode>(ownershipMode);
   const [dropActive, setDropActive] = useState(false);
   const [streamStatus, setStreamStatus] = useState<'connecting' | 'live' | 'exited'>('connecting');
   const [remoteDims, setRemoteDims] = useState<string>('');
+  const [localMeta, setLocalMeta] = useState<PaneMetadata>({ ports: [], resumeRecords: [] });
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [editingLabel, setEditingLabel] = useState(false);
+  const [draftLabel, setDraftLabel] = useState(label || '');
 
   ownershipRef.current = ownershipMode;
+
+  useEffect(() => {
+    setDraftLabel(label || '');
+  }, [label]);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
+    const initialFont = fontSize ?? (window.innerWidth < 900 ? 12 : 13);
     const term = new Terminal({
       cursorBlink: true,
       allowProposedApi: true,
       fontFamily: '"JetBrains Mono", "SF Mono", Menlo, Consolas, monospace',
-      fontSize: window.innerWidth < 900 ? 12 : 13,
+      fontSize: initialFont,
       lineHeight: 1.18,
       scrollback: 10000,
       theme: {
@@ -66,7 +112,9 @@ export function TerminalPane({
       },
     });
     const fit = new FitAddon();
+    const searchAddon = new SearchAddon();
     term.loadAddon(fit);
+    term.loadAddon(searchAddon);
     term.loadAddon(new WebLinksAddon());
     term.open(el);
 
@@ -82,8 +130,13 @@ export function TerminalPane({
       // Fallback transparently to DOM/Canvas renderer
     }
 
+    // Consume all terminal queries silently on the browser side because Rex's server-side
+    // libghostty already answered them locally on the PTY.
+    const queryGuard = installPassiveQuerySinks(term);
+
     termRef.current = term;
     fitRef.current = fit;
+    searchAddonRef.current = searchAddon;
 
     const notifyFit = () => {
       try {
@@ -98,7 +151,31 @@ export function TerminalPane({
     requestAnimationFrame(notifyFit);
 
     const onDataDisp = term.onData((data) => {
-      void control.terminalWrite(sessionId, blockId, data);
+      const cleaned = queryGuard.filterOnData(data);
+      if (!cleaned) return;
+      void control.terminalWrite(sessionId, blockId, cleaned);
+    });
+
+    // Hydrate process, ports, and agent resume metadata on mount
+    let alive = true;
+    void Promise.allSettled([
+      control.terminalProcess(sessionId, blockId),
+      control.terminalPorts(sessionId, blockId),
+      control.programResumeRecords(sessionId, blockId),
+    ]).then(([procRes, portsRes, resumeRes]) => {
+      if (!alive) return;
+      setLocalMeta((prev) => ({
+        ...prev,
+        ...(procRes.status === 'fulfilled'
+          ? {
+              foregroundName: procRes.value.foreground?.name ?? procRes.value.child?.name ?? prev.foregroundName,
+              cwd: procRes.value.foreground?.cwd ?? procRes.value.child?.cwd ?? prev.cwd,
+              home: procRes.value.home ?? prev.home,
+            }
+          : {}),
+        ports: portsRes.status === 'fulfilled' ? portsRes.value.ports ?? [] : prev.ports,
+        resumeRecords: resumeRes.status === 'fulfilled' ? resumeRes.value.records ?? [] : prev.resumeRecords,
+      }));
     });
 
     const wsBase = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
@@ -122,6 +199,16 @@ export function TerminalPane({
           if (ownershipRef.current === 'observer') {
             term.resize(msg.cols, msg.rows);
           }
+        } else if (msg.type === 'theme') {
+          const nextTheme = toXtermTheme(msg as {
+            foreground?: string;
+            background?: string;
+            cursor?: string;
+            palette?: string[];
+          });
+          if (Object.keys(nextTheme).length > 0) {
+            term.options.theme = { ...term.options.theme, ...nextTheme };
+          }
         } else if (msg.type === 'child_exited') {
           setStreamStatus('exited');
         }
@@ -140,15 +227,35 @@ export function TerminalPane({
     ro.observe(el);
 
     return () => {
+      alive = false;
       ro.disconnect();
       onDataDisp.dispose();
+      queryGuard.dispose();
       stream.stop();
+      searchAddon.dispose();
       webgl?.dispose();
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
+      searchAddonRef.current = null;
     };
   }, [hostId, sessionId, blockId, control, wasm]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term || typeof fontSize !== 'number') return;
+    if (term.options.fontSize !== fontSize) {
+      term.options.fontSize = fontSize;
+      if (ownershipRef.current === 'owner' && fitRef.current) {
+        try {
+          fitRef.current.fit();
+          onResizeFit(term.cols, term.rows);
+        } catch {
+          // Ignore transient fit failure during unmount
+        }
+      }
+    }
+  }, [fontSize]);
 
   useEffect(() => {
     if (ownershipMode === 'owner' && fitRef.current && termRef.current) {
@@ -163,6 +270,25 @@ export function TerminalPane({
       termRef.current?.focus();
     }
   }, [ownershipMode, focused]);
+
+  useEffect(() => {
+    if (searchOpen) {
+      queueMicrotask(() => searchInputRef.current?.focus());
+    }
+  }, [searchOpen]);
+
+  const effectiveMeta: PaneMetadata = {
+    foregroundName: metadata?.foregroundName ?? localMeta.foregroundName,
+    cwd: metadata?.cwd ?? localMeta.cwd,
+    home: metadata?.home ?? localMeta.home,
+    title: metadata?.title ?? localMeta.title,
+    ports: metadata?.ports?.length ? metadata.ports : localMeta.ports,
+    resumeRecords: metadata?.resumeRecords?.length ? metadata.resumeRecords : localMeta.resumeRecords,
+  };
+
+  const shortCwd = formatShortCwd(effectiveMeta.cwd, effectiveMeta.home);
+  const procCwdLabel = [effectiveMeta.foregroundName, shortCwd].filter(Boolean).join(' · ');
+  const resumeChoice = selectTrustedResumeCommand(effectiveMeta.resumeRecords, effectiveMeta.foregroundName);
 
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
@@ -189,13 +315,30 @@ export function TerminalPane({
     await uploadRexFileBatch({ wsUrl: dataUrl, files: items });
   };
 
+  const commitLabel = () => {
+    setEditingLabel(false);
+    const trimmed = draftLabel.trim();
+    if (trimmed && trimmed !== (label || '') && onRenameBlock) {
+      onRenameBlock(trimmed);
+    }
+  };
+
   return (
     <div
       className={`terminal-pane ${focused ? 'focused' : ''}`}
       data-testid={`terminal-pane-${blockId}`}
       onMouseDown={() => {
         onFocus();
-        termRef.current?.focus();
+        if (!searchOpen && !editingLabel) {
+          termRef.current?.focus();
+        }
+      }}
+      onKeyDown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+          e.preventDefault();
+          e.stopPropagation();
+          setSearchOpen(true);
+        }
       }}
       onDragOver={(e) => {
         e.preventDefault();
@@ -207,11 +350,122 @@ export function TerminalPane({
       <div className="pane-header">
         <span className="pane-title">
           <span className={`dot dot-${streamStatus}`} />
-          {label || blockId.slice(0, 14)}
+          {editingLabel ? (
+            <input
+              type="text"
+              className="inline-rename-input"
+              value={draftLabel}
+              autoFocus
+              onChange={(e) => setDraftLabel(e.target.value)}
+              onBlur={commitLabel}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') commitLabel();
+                if (e.key === 'Escape') {
+                  setDraftLabel(label || '');
+                  setEditingLabel(false);
+                }
+              }}
+              onClick={(e) => e.stopPropagation()}
+            />
+          ) : (
+            <span
+              className="pane-label-text"
+              title={onRenameBlock ? 'Double-click to rename pane' : undefined}
+              onDoubleClick={(e) => {
+                if (!onRenameBlock) return;
+                e.stopPropagation();
+                setEditingLabel(true);
+              }}
+            >
+              {label || blockId.slice(0, 14)}
+            </span>
+          )}
+          {procCwdLabel ? (
+            <span className="pane-proc" data-testid="pane-proc-cwd" title={effectiveMeta.title || effectiveMeta.cwd}>
+              {procCwdLabel}
+            </span>
+          ) : null}
           {remoteDims ? <span className="pane-dims">{remoteDims}</span> : null}
         </span>
+
         <div className="pane-meta">
-          <span className={`mode-badge ${ownershipMode}`}>{ownershipMode}</span>
+          {effectiveMeta.ports.slice(0, 3).map((p) => (
+            <span key={`${p.port}-${p.protocol ?? 'tcp'}`} className="port-pill" title={`${p.protocol ?? 'tcp'} listening port`}>
+              :{p.port}
+            </span>
+          ))}
+          {resumeChoice && (
+            <button
+              type="button"
+              className="resume-chip"
+              data-testid="pane-resume-btn"
+              title={`Run: ${resumeChoice.commandLine}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                void control.terminalWrite(sessionId, blockId, `${resumeChoice.commandLine}\r`);
+                termRef.current?.focus();
+              }}
+            >
+              <RotateCcw size={11} />
+              <span>Resume {resumeChoice.label}</span>
+            </button>
+          )}
+          {ownershipMode === 'observer' && <span className="mode-badge observer">observer</span>}
+          <button
+            type="button"
+            className="pane-icon-btn"
+            title="Find in scrollback (Ctrl/Cmd+F)"
+            aria-label="Search terminal"
+            onClick={(e) => {
+              e.stopPropagation();
+              setSearchOpen((v) => !v);
+            }}
+          >
+            <Search size={12} />
+          </button>
+          {layerKind === 'floating' && onDockBlock && (
+            <button
+              type="button"
+              className="pane-icon-btn"
+              title="Dock back into split layout"
+              aria-label="Dock pane"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDockBlock();
+              }}
+            >
+              <Columns2 size={12} />
+            </button>
+          )}
+          {canStash && onStashBlock && (
+            <button
+              type="button"
+              className="pane-icon-btn"
+              data-testid="pane-stash-btn"
+              title="Stash / minimize pane into tray"
+              aria-label="Stash pane"
+              onClick={(e) => {
+                e.stopPropagation();
+                onStashBlock();
+              }}
+            >
+              <Minimize2 size={12} />
+            </button>
+          )}
+          {onZoomBlock && (
+            <button
+              type="button"
+              className="pane-icon-btn"
+              title="Zoom / unzoom pane"
+              aria-label="Zoom pane"
+              onClick={(e) => {
+                e.stopPropagation();
+                onZoomBlock();
+              }}
+            >
+              <Maximize2 size={12} />
+            </button>
+          )}
           {onCloseBlock && (
             <button
               type="button"
@@ -227,7 +481,68 @@ export function TerminalPane({
           )}
         </div>
       </div>
-      <div ref={containerRef} className="xterm-mount" />
+
+      {searchOpen && (
+        <div className="pane-search-bar" onClick={(e) => e.stopPropagation()}>
+          <input
+            ref={searchInputRef}
+            type="text"
+            className="path-input"
+            placeholder="Find in terminal..."
+            value={searchQuery}
+            onChange={(e) => {
+              const q = e.target.value;
+              setSearchQuery(q);
+              if (q) searchAddonRef.current?.findNext(q, { incremental: true });
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && searchQuery) {
+                e.preventDefault();
+                if (e.shiftKey) {
+                  searchAddonRef.current?.findPrevious(searchQuery);
+                } else {
+                  searchAddonRef.current?.findNext(searchQuery);
+                }
+              } else if (e.key === 'Escape') {
+                setSearchOpen(false);
+                termRef.current?.focus();
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="btn-xs"
+            aria-label="Previous match"
+            onClick={() => searchQuery && searchAddonRef.current?.findPrevious(searchQuery)}
+          >
+            <ChevronUp size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn-xs"
+            aria-label="Next match"
+            onClick={() => searchQuery && searchAddonRef.current?.findNext(searchQuery)}
+          >
+            <ChevronDown size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn-xs"
+            aria-label="Close find bar"
+            onClick={() => {
+              setSearchOpen(false);
+              termRef.current?.focus();
+            }}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      <div
+        ref={containerRef}
+        className={`xterm-mount ${ownershipMode === 'observer' ? 'observer-scroll' : ''}`}
+      />
       {dropActive && <div className="drop-overlay">Drop files to upload & paste paths</div>}
     </div>
   );

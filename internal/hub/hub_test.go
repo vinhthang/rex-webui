@@ -173,3 +173,124 @@ func TestHubAggregatesHealthyAndDegradedHostsAndOSC7501Attention(t *testing.T) {
 	}
 	t.Fatalf("hub did not converge in time: %+v", h.Snapshot())
 }
+
+func TestHubRemovesAttentionOnPluralIDsPayload(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/control" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rex.control.v1"}})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		var hello map[string]any
+		if err := wsjson.Read(r.Context(), conn, &hello); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{
+			"type":         "welcome",
+			"api_revision": 31,
+			"client":       map[string]any{"resumed": false, "reconnect_token": "tok"},
+		})
+
+		for {
+			var req struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+			}
+			if err := wsjson.Read(r.Context(), conn, &req); err != nil {
+				return
+			}
+			if req.Method == "session.attach_all" {
+				_ = wsjson.Write(r.Context(), conn, map[string]any{
+					"type":    "response",
+					"id":      req.ID,
+					"seq":     0,
+					"payload": map[string]any{"sessions": []map[string]any{{"session_id": "session:111", "label": "work"}}},
+				})
+				_ = wsjson.Write(r.Context(), conn, map[string]any{
+					"type": "event",
+					"seq":  1,
+					"payload": map[string]any{
+						"type": "session_event",
+						"payload": map[string]any{
+							"session_id": "session:111",
+							"event": map[string]any{
+								"type": "block_event",
+								"payload": map[string]any{
+									"block_id":     "block:222",
+									"creator_name": "com.superlogical.terminal",
+									"name":         "program_status_changed",
+									"payload": map[string]any{
+										"id":     "rec-1",
+										"reason": "report",
+										"record": map[string]any{
+											"state": "done",
+											"app":   "pytest",
+											"msg":   "done",
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+				_ = wsjson.Write(r.Context(), conn, map[string]any{
+					"type": "event",
+					"seq":  2,
+					"payload": map[string]any{
+						"type": "session_event",
+						"payload": map[string]any{
+							"session_id": "session:111",
+							"event": map[string]any{
+								"type": "block_event",
+								"payload": map[string]any{
+									"block_id":     "block:222",
+									"creator_name": "com.superlogical.terminal",
+									"name":         "program_status_removed",
+									"payload": map[string]any{
+										"ids":    []string{"rec-1"},
+										"reason": "cleared",
+									},
+								},
+							},
+						},
+					},
+				})
+			} else {
+				_ = wsjson.Write(r.Context(), conn, map[string]any{"type": "response", "id": req.ID, "seq": 2, "payload": map[string]any{}})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	dialer := func(ctx context.Context, _ config.HostSpec) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	}
+
+	h := hub.New([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, dialer)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	go h.Run(ctx)
+
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	sawOnline := false
+	for time.Now().Before(deadline) {
+		snap := h.Snapshot()
+		if len(snap.Hosts) == 1 && snap.Hosts[0].Status == "online" {
+			sawOnline = true
+			if len(snap.Attention) == 0 {
+				// Wait briefly to confirm plural remove wasn't missed before insert
+				time.Sleep(80 * time.Millisecond)
+				if len(h.Snapshot().Attention) == 0 {
+					return
+				}
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected plural program_status_removed to clear attention (sawOnline=%v): %+v", sawOnline, h.Snapshot())
+}

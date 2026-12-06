@@ -106,3 +106,55 @@ export interface ClientKeyPayload {
   composing: boolean;
   action: 'press' | 'release' | 'repeat';
 }
+
+export interface ProcessInfo {
+  pid: number;
+  name: string;
+  cwd?: string;
+  argv0?: string;
+  path?: string;
+  user?: string;
+}
+
+export interface TerminalProcessResult {
+  foreground?: ProcessInfo | null;
+  child?: ProcessInfo | null;
+  home?: string;
+  last_exit?: { exit_code: number } | null;
+}
+
+export interface PortEntry {
+  port: number;
+  address?: string;
+  protocol?: string;
+  pid?: number;
+}
+
+export interface TerminalPortsResult {
+  status: string;
+  ports: PortEntry[] | null;
+}
+
+export interface ProgramResumeRecord {
+  program?: string;
+  chosen?: boolean;
+  trusted?: boolean;
+  command?: string[];
+  cwd?: string;
+}
+
+export interface PaneMetadata {
+  foregroundName?: string;
+  cwd?: string;
+  home?: string;
+  title?: string;
+  ports: PortEntry[];
+  resumeRecords: ProgramResumeRecord[];
+}
+
+export interface DiagnosticEvent {
+  seq: number;
+  at: string;
+  eventType: string;
+  summary: string;
+}
