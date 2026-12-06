@@ -276,32 +276,86 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
     expect(onCreateSession).toHaveBeenCalledWith('arm10', 'dev');
   });
 
-  it('supports hybrid Prompt composer and 1-tap Raw Keys toggle in MobileKeybar', () => {
+  it('supports hybrid Prompt composer, multi-line newlines with bracketed paste, voice dictation, and Raw toggle in MobileKeybar', async () => {
     const onKey = vi.fn();
     const onWrite = vi.fn();
+    const onPaste = vi.fn(async () => {});
     const onRawModeChange = vi.fn();
-    render(
-      <MobileKeybar
-        onClientKey={onKey}
-        onWrite={onWrite}
-        onNextPane={vi.fn()}
-        rawMode={false}
-        onRawModeChange={onRawModeChange}
-      />,
-    );
 
-    const composer = screen.getByTestId('mobile-composer-input') as HTMLTextAreaElement;
-    const sendBtn = screen.getByTestId('mobile-composer-send');
-    fireEvent.change(composer, { target: { value: 'agy --version' } });
-    fireEvent.click(sendBtn);
-    expect(onWrite).toHaveBeenCalledWith('agy --version\r');
-    expect(composer.value).toBe('');
+    let recInstance: any = null;
+    class MockSpeechRec {
+      continuous = false;
+      interimResults = false;
+      lang = '';
+      onresult: ((ev: any) => void) | null = null;
+      onerror: ((ev: any) => void) | null = null;
+      onend: (() => void) | null = null;
+      constructor() {
+        recInstance = this;
+      }
+      start = vi.fn();
+      stop = vi.fn();
+    }
+    const origRec = (window as any).webkitSpeechRecognition;
+    (window as any).webkitSpeechRecognition = MockSpeechRec;
 
-    fireEvent.click(sendBtn);
-    expect(onWrite).toHaveBeenLastCalledWith('\r');
+    try {
+      render(
+        <MobileKeybar
+          onClientKey={onKey}
+          onWrite={onWrite}
+          onPaste={onPaste}
+          onNextPane={vi.fn()}
+          rawMode={false}
+          onRawModeChange={onRawModeChange}
+        />,
+      );
 
-    fireEvent.click(screen.getByTestId('mobile-input-mode-toggle'));
-    expect(onRawModeChange).toHaveBeenCalledWith(true);
+      const composer = screen.getByTestId('mobile-composer-input') as HTMLTextAreaElement;
+      const sendBtn = screen.getByTestId('mobile-composer-send');
+      expect(composer.getAttribute('enterkeyhint')).toBe('enter');
+
+      // Plain Enter must NOT submit so mobile users can insert newlines freely
+      fireEvent.change(composer, { target: { value: 'line 1' } });
+      fireEvent.keyDown(composer, { key: 'Enter' });
+      expect(onWrite).not.toHaveBeenCalled();
+      expect(onPaste).not.toHaveBeenCalled();
+
+      // Multi-line submit sends bracketed paste first, then \r
+      fireEvent.change(composer, { target: { value: 'line 1\nline 2' } });
+      fireEvent.click(sendBtn);
+      await vi.waitFor(() => expect(onPaste).toHaveBeenCalledWith('line 1\nline 2'));
+      await vi.waitFor(() => expect(onWrite).toHaveBeenCalledWith('\r'));
+      expect(composer.value).toBe('');
+
+      // Voice lang toggle EN -> VI and mic dictation appends into composer
+      const langBtn = screen.getByTestId('mobile-voice-lang');
+      expect(langBtn).toHaveTextContent(/en/i);
+      fireEvent.click(langBtn);
+      expect(langBtn).toHaveTextContent(/vi/i);
+
+      fireEvent.click(screen.getByTestId('mobile-voice-btn'));
+      expect(recInstance).not.toBeNull();
+      expect(recInstance.lang).toBe('vi-VN');
+      recInstance.onresult({
+        resultIndex: 0,
+        results: [{ isFinal: true, 0: { transcript: 'check git status' } }],
+      });
+      await vi.waitFor(() => expect(composer.value).toContain('check git status'));
+
+      // Hardware shortcut Ctrl+Enter submits current text
+      fireEvent.keyDown(composer, { key: 'Enter', ctrlKey: true });
+      await vi.waitFor(() => expect(onWrite).toHaveBeenCalledWith('check git status\r'));
+
+      // Empty click sends bare \r
+      fireEvent.click(sendBtn);
+      expect(onWrite).toHaveBeenLastCalledWith('\r');
+
+      fireEvent.click(screen.getByTestId('mobile-input-mode-toggle'));
+      expect(onRawModeChange).toHaveBeenCalledWith(true);
+    } finally {
+      (window as any).webkitSpeechRecognition = origRec;
+    }
   });
 
   it('omits duplicate .pane-header chrome when TerminalPane is rendered in compactMobile mode', () => {
@@ -445,6 +499,19 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
           );
           return;
         }
+        if (msg.method === 'com.superlogical.terminal.format' && msg.payload?.args?.format === 'text') {
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                seq: 3,
+                payload: { content: 'LONG_HISTORY_LINE_1\nLONG_HISTORY_LINE_99\n> ready', eof: true },
+              }),
+            }),
+          );
+          return;
+        }
         queueMicrotask(() =>
           this.onmessage?.({ data: JSON.stringify({ type: 'response', id: msg.id, seq: 3, payload: { records: [], ports: [] } }) }),
         );
@@ -475,6 +542,13 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
         expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('430px');
         expect(document.documentElement.dataset.keyboardOpen).toBe('true');
       });
+
+      // Toggle Reader view to navigate unwrapped long output while composer stays mounted
+      fireEvent.click(screen.getByTestId('mobile-reader-toggle'));
+      await vi.waitFor(() =>
+        expect(screen.getByTestId('mobile-reader-view')).toHaveTextContent('LONG_HISTORY_LINE_1'),
+      );
+      expect(screen.getByTestId('mobile-composer-input')).toBeInTheDocument();
 
       fireEvent.click(screen.getByTestId('mobile-back-btn'));
       await vi.waitFor(() => expect(screen.getByTestId('mobile-home-screen')).toBeInTheDocument());

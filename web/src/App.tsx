@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
+  BookOpen,
   ChevronLeft,
   Columns2,
   Eye,
@@ -14,6 +15,7 @@ import {
   Monitor,
   MoreHorizontal,
   Plus,
+  RefreshCw,
   RotateCcw,
   Rows2,
   Search,
@@ -113,8 +115,13 @@ export function App() {
     typeof window !== 'undefined' && window.location.hash === '#terminal' ? 'terminal' : 'home',
   );
   const [mobileRawMode, setMobileRawMode] = useState(false);
+  const [mobileKeysOpen, setMobileKeysOpen] = useState(false);
+  const [mobileReaderOpen, setMobileReaderOpen] = useState(false);
+  const [readerText, setReaderText] = useState('');
+  const [readerLoading, setReaderLoading] = useState(false);
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
   const [mobileSearchSignal, setMobileSearchSignal] = useState(0);
+  const readerRef = useRef<HTMLDivElement | null>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= MOBILE_BREAKPOINT_PX : true,
@@ -565,9 +572,37 @@ export function App() {
 
   const navigateMobileHome = () => {
     setMobileSheetOpen(false);
+    setMobileReaderOpen(false);
     setMobileScreen('home');
     if (typeof window !== 'undefined' && window.location.hash === '#terminal') {
       window.history.replaceState({ rexMobile: 'home' }, '', window.location.pathname + window.location.search);
+    }
+  };
+
+  const refreshReaderText = useCallback(async () => {
+    const ctrl = controlRef.current;
+    if (!ctrl || !activeSessionId || !focusedBlockId) return;
+    setReaderLoading(true);
+    try {
+      const txt = await ctrl.terminalFormatText(activeSessionId, focusedBlockId);
+      setReaderText(txt);
+      requestAnimationFrame(() => {
+        if (readerRef.current) {
+          readerRef.current.scrollTop = readerRef.current.scrollHeight;
+        }
+      });
+    } catch (err) {
+      setErrorBanner(`Reader refresh failed: ${(err as Error).message}`);
+    } finally {
+      setReaderLoading(false);
+    }
+  }, [activeSessionId, focusedBlockId]);
+
+  const toggleMobileReader = () => {
+    const next = !mobileReaderOpen;
+    setMobileReaderOpen(next);
+    if (next) {
+      void refreshReaderText();
     }
   };
 
@@ -802,9 +837,23 @@ export function App() {
 
             <button
               type="button"
+              className={`icon-btn ${mobileReaderOpen ? 'btn-active' : ''}`}
+              data-testid="mobile-reader-toggle"
+              aria-label="Toggle long-text reader view"
+              title="Reader view for scrolling long text & selecting"
+              onClick={toggleMobileReader}
+            >
+              <BookOpen size={15} />
+            </button>
+
+            <button
+              type="button"
               className="icon-btn"
               aria-label="Search terminal"
-              onClick={() => setMobileSearchSignal((n) => n + 1)}
+              onClick={() => {
+                setMobileReaderOpen(false);
+                setMobileSearchSignal((n) => n + 1);
+              }}
             >
               <Search size={15} />
             </button>
@@ -836,8 +885,29 @@ export function App() {
 
         {errorBanner && <div className="error-banner">{errorBanner}</div>}
 
-        <main className="stage-shell mobile-stage-shell">
-          {activeWindow && activeSessionId && sessionView?.session_id === activeSessionId && selectedHostId && controlRef.current && wasm ? (
+        <main
+          className={`stage-shell mobile-stage-shell ${
+            mobileRawMode ? 'is-raw-mode' : mobileKeysOpen ? 'has-keys-open' : ''
+          }`}
+        >
+          {mobileReaderOpen ? (
+            <div ref={readerRef} className="mobile-reader-view" data-testid="mobile-reader-view">
+              <div className="mobile-reader-bar">
+                <span className="nav-meta">Unwrapped scrollback ({activeSessionLabel})</span>
+                <button
+                  type="button"
+                  className="btn-xs"
+                  onClick={() => void refreshReaderText()}
+                  disabled={readerLoading}
+                >
+                  <RefreshCw size={12} className={readerLoading ? 'spin' : ''} /> Refresh
+                </button>
+              </div>
+              <pre className="mobile-reader-pre">
+                {readerText || (readerLoading ? 'Loading terminal history...' : '(empty scrollback)')}
+              </pre>
+            </div>
+          ) : activeWindow && activeSessionId && sessionView?.session_id === activeSessionId && selectedHostId && controlRef.current && wasm ? (
             <SplitStage
               key={`${selectedHostId}-${activeSessionId}`}
               hostId={selectedHostId}
@@ -875,14 +945,16 @@ export function App() {
         {focusedBlockId && activeSessionId && controlRef.current && (
           <MobileKeybar
             onClientKey={(k) => void controlRef.current?.sendClientKey(activeSessionId, focusedBlockId, k)}
-            onWrite={(txt) => void controlRef.current?.terminalWrite(activeSessionId, focusedBlockId, txt)}
-            onPaste={(txt) => void controlRef.current?.sendPaste(activeSessionId, focusedBlockId, txt)}
+            onWrite={(txt) => controlRef.current?.terminalWrite(activeSessionId, focusedBlockId, txt)}
+            onPaste={(txt) => controlRef.current?.sendPaste(activeSessionId, focusedBlockId, txt)}
             onNextPane={handleNextPane}
             paneCount={activeBlockIds.length}
             paneIndex={focusedIndex}
             resumeChoice={focusedResumeChoice}
             rawMode={mobileRawMode}
             onRawModeChange={setMobileRawMode}
+            defaultKeysExpanded={false}
+            onKeysExpandedChange={setMobileKeysOpen}
           />
         )}
 

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/vinhthang/rex-webui/internal/auth"
 	"github.com/vinhthang/rex-webui/internal/config"
@@ -56,5 +57,33 @@ func TestServerRoutesHealthMetricsHostsAndMe(t *testing.T) {
 	var payload map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil || payload["email"] != "thanghv@gmail.com" {
 		t.Fatalf("unexpected /api/me payload: %s (%v)", rec.Body.String(), err)
+	}
+}
+
+func TestStaticIndexNoStoreAndHashedAssetsImmutable(t *testing.T) {
+	staticFS := fstest.MapFS{
+		"index.html":        {Data: []byte("<html></html>")},
+		"ghostsnp.wasm":     {Data: []byte{0x00, 0x61, 0x73, 0x6d}},
+		"assets/app-123.js": {Data: []byte("console.log(1)")},
+	}
+	s := server.New(config.Config{Port: 8767, DevLocal: true}, nil, hub.New(nil, nil), nil, staticFS)
+	h := s.Handler()
+
+	recRoot := httptest.NewRecorder()
+	h.ServeHTTP(recRoot, httptest.NewRequest(http.MethodGet, "/", nil))
+	if cc := recRoot.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") || !strings.Contains(cc, "no-cache") {
+		t.Fatalf("GET / Cache-Control=%q want no-cache + no-store", cc)
+	}
+
+	recWasm := httptest.NewRecorder()
+	h.ServeHTTP(recWasm, httptest.NewRequest(http.MethodGet, "/ghostsnp.wasm", nil))
+	if cc := recWasm.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("GET /ghostsnp.wasm Cache-Control=%q want no-store", cc)
+	}
+
+	recAsset := httptest.NewRecorder()
+	h.ServeHTTP(recAsset, httptest.NewRequest(http.MethodGet, "/assets/app-123.js", nil))
+	if cc := recAsset.Header().Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+		t.Fatalf("GET /assets/app-123.js Cache-Control=%q want immutable", cc)
 	}
 }

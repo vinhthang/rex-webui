@@ -6,6 +6,7 @@ import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import {
+  ArrowDown,
   ChevronDown,
   ChevronUp,
   Columns2,
@@ -96,6 +97,7 @@ export function TerminalPane({
   const [searchQuery, setSearchQuery] = useState('');
   const [editingLabel, setEditingLabel] = useState(false);
   const [draftLabel, setDraftLabel] = useState(label || '');
+  const [isScrolledUp, setIsScrolledUp] = useState(false);
 
   ownershipRef.current = ownershipMode;
   compactRef.current = compactMobile;
@@ -167,6 +169,10 @@ export function TerminalPane({
       const cleaned = queryGuard.filterOnData(data);
       if (!cleaned) return;
       void control.terminalWrite(sessionId, blockId, cleaned);
+    });
+    const onScrollDisp = term.onScroll(() => {
+      const active = term.buffer.active;
+      setIsScrolledUp(active.viewportY < active.baseY);
     });
 
     // Hydrate process, ports, and agent resume metadata on mount
@@ -242,6 +248,7 @@ export function TerminalPane({
     return () => {
       alive = false;
       ro.disconnect();
+      onScrollDisp.dispose();
       onDataDisp.dispose();
       queryGuard.dispose();
       stream.stop();
@@ -367,7 +374,10 @@ export function TerminalPane({
     <div
       className={`terminal-pane ${focused ? 'focused' : ''} ${compactMobile ? 'compact-mobile' : ''}`}
       data-testid={`terminal-pane-${blockId}`}
-      onMouseDown={() => {
+      onMouseDown={(e) => {
+        if (compactMobile && !mobileRawMode && !searchOpen) {
+          e.preventDefault();
+        }
         onFocus();
         if (!searchOpen && !editingLabel && (!compactMobile || mobileRawMode)) {
           termRef.current?.focus();
@@ -597,7 +607,7 @@ export function TerminalPane({
           const dy = curY - st.lastY;
           st.lastY = curY;
           const total = st.remPx + dy;
-          const stepPx = 18;
+          const stepPx = 14;
           const lines = Math.trunc(total / stepPx);
           st.remPx = total - lines * stepPx;
           if (lines !== 0) {
@@ -613,6 +623,19 @@ export function TerminalPane({
           touchDragRef.current = null;
         }}
       />
+      {isScrolledUp && (
+        <button
+          type="button"
+          className="scroll-bottom-pill"
+          onClick={(e) => {
+            e.stopPropagation();
+            termRef.current?.scrollToBottom();
+            setIsScrolledUp(false);
+          }}
+        >
+          <ArrowDown size={12} /> Latest
+        </button>
+      )}
       {dropActive && <div className="drop-overlay">Drop files to upload & paste paths</div>}
     </div>
   );

@@ -45,7 +45,7 @@ describe('RexControlClient', () => {
     await vi.waitFor(() => expect(ws.sent).toHaveLength(1));
 
     const hello = JSON.parse(ws.sent[0]);
-    expect(hello).toMatchObject({ type: 'hello', api_revision: 31, client: { version: '0.3.0' } });
+    expect(hello).toMatchObject({ type: 'hello', api_revision: 31, client: { version: '0.4.0' } });
     expect(ws.protocols).toBe('rex.control.v1');
 
     ws.emitServer({
@@ -169,7 +169,7 @@ describe('RexControlClient', () => {
     ws.emitServer({ type: 'welcome', api_revision: 31, client: { resumed: false, reconnect_token: 't' } });
     await connectP;
 
-    const checks: Array<{ call: () => Promise<unknown>; method: string; expectedPayload: Record<string, unknown>; reply: Record<string, unknown> }> = [
+    const checks: Array<{ call: () => Promise<unknown>; method: string; expectedPayload: Record<string, unknown>; reply: Record<string, unknown>; expectedResult?: unknown }> = [
       {
         call: () => client.floatBlock('session:1', 'block:1'),
         method: 'session.float_block',
@@ -213,6 +213,17 @@ describe('RexControlClient', () => {
         reply: { status: 'ok', ports: [{ port: 8767, protocol: 'tcp' }] },
       },
       {
+        call: () => client.terminalFormatText('session:1', 'block:1'),
+        method: 'com.superlogical.terminal.format',
+        expectedPayload: {
+          session_id: 'session:1',
+          block_id: 'block:1',
+          args: { format: 'text', trim: true, unwrap: true, max_bytes: 983040 },
+        },
+        reply: { content: 'line one\nline two', eof: true },
+        expectedResult: 'line one\nline two',
+      },
+      {
         call: () => client.programResumeRecords('session:1', 'block:1'),
         method: 'com.superlogical.terminal.program_resume_records',
         expectedPayload: { session_id: 'session:1', block_id: 'block:1', args: {} },
@@ -228,7 +239,7 @@ describe('RexControlClient', () => {
       expect(req.method).toBe(c.method);
       expect(req.payload).toEqual(c.expectedPayload);
       ws.emitServer({ type: 'response', id: req.id, seq: 1 + i, payload: c.reply });
-      await expect(promise).resolves.toEqual(c.reply);
+      await expect(promise).resolves.toEqual(c.expectedResult ?? c.reply);
     }
 
     client.close();

@@ -63,7 +63,7 @@ export class RexControlClient {
             kind: 'app',
             platform: 'web',
             name: 'rex-webui',
-            version: '0.3.0',
+            version: '0.4.0',
           },
         };
         if (this.reconnectToken) {
@@ -376,20 +376,15 @@ export class RexControlClient {
     });
   }
 
-  async terminalFormatVt(sessionId: string, blockId: string): Promise<string> {
+  private async readFormattedTerminal(
+    sessionId: string,
+    blockId: string,
+    args: Record<string, unknown>,
+  ): Promise<string> {
     const first = await this.call<{ content: string; id?: number; eof?: boolean }>('com.superlogical.terminal.format', {
       session_id: sessionId,
       block_id: blockId,
-      args: {
-        format: 'vt',
-        extra_cursor: true,
-        extra_modes: true,
-        extra_palette: true,
-        extra_style: true,
-        extra_scrolling_region: true,
-        extra_hyperlink: true,
-        max_bytes: 983040,
-      },
+      args,
     });
     let combined = first.content || '';
     let id = first.id;
@@ -410,6 +405,28 @@ export class RexControlClient {
       id = chunk.id;
     }
     return combined;
+  }
+
+  terminalFormatVt(sessionId: string, blockId: string): Promise<string> {
+    return this.readFormattedTerminal(sessionId, blockId, {
+      format: 'vt',
+      extra_cursor: true,
+      extra_modes: true,
+      extra_palette: true,
+      extra_style: true,
+      extra_scrolling_region: true,
+      extra_hyperlink: true,
+      max_bytes: 983040,
+    });
+  }
+
+  terminalFormatText(sessionId: string, blockId: string): Promise<string> {
+    return this.readFormattedTerminal(sessionId, blockId, {
+      format: 'text',
+      trim: true,
+      unwrap: true,
+      max_bytes: 983040,
+    });
   }
 
   sendClientKey(sessionId: string, blockId: string, key: ClientKeyPayload): Promise<{ handled: boolean }> {
