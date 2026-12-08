@@ -62,6 +62,9 @@ func main() {
 		log.Fatalf("ssh manager error: %v", err)
 	}
 	defer mgr.Close()
+	if err := mgr.ValidateHosts(cfg.Hosts); err != nil {
+		log.Fatalf("host transport error: %v", err)
+	}
 
 	var allowedOrigins []string
 	if cfg.PublicBaseURL != "" {

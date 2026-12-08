@@ -8,8 +8,7 @@ RUN pnpm install --frozen-lockfile
 COPY web/ ./
 RUN pnpm build
 
-FROM --platform=$BUILDPLATFORM golang:alpine AS go-builder
-ENV GOTOOLCHAIN=auto
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS go-builder
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
@@ -22,7 +21,7 @@ ARG TARGETARCH=arm64
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/rex-webui ./cmd/rex-webui
 
 FROM gcr.io/distroless/static-debian12:nonroot
-USER 1000:1000
+USER nonroot:nonroot
 WORKDIR /app
 COPY --from=go-builder /out/rex-webui /usr/local/bin/rex-webui
 ENV PORT=8767
