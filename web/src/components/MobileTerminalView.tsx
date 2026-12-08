@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   BookOpen,
@@ -163,12 +163,14 @@ export function MobileTerminalView({
     }
   }, [activeSessionId, fetchFormattedText, focusedBlockId]);
 
-  const toggleMobileReader = () => {
-    const next = !mobileReaderOpen;
-    setMobileReaderOpen(next);
-    if (next) {
+  useEffect(() => {
+    if (mobileReaderOpen) {
       void refreshReaderText();
     }
+  }, [mobileReaderOpen, refreshReaderText]);
+
+  const toggleMobileReader = () => {
+    setMobileReaderOpen((v) => !v);
   };
 
   return (

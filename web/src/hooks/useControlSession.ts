@@ -176,7 +176,7 @@ export function useControlSession({
     }
   }, []);
 
-  const switchSession = useCallback(
+  const attachAndFocusSession = useCallback(
     async (sid: string, targetBlockId?: string) => {
       const ctrl = controlRef.current;
       if (!ctrl) return;
@@ -225,6 +225,13 @@ export function useControlSession({
     [selectedHostId, updateActiveSessionId],
   );
 
+  const switchSession = useCallback(
+    async (sid: string, targetBlockId?: string) => {
+      await runControlAction('Switch session', () => attachAndFocusSession(sid, targetBlockId));
+    },
+    [attachAndFocusSession, runControlAction],
+  );
+
   // Connect WebSocket control channel whenever selectedHostId changes
   useEffect(() => {
     if (!selectedHostId) return;
@@ -261,16 +268,16 @@ export function useControlSession({
           const created = await ctrl.createSession(jump.blockId || 'mobile');
           const after = await ctrl.listSessions();
           setSessions(after.sessions ?? []);
-          await switchSession(created.session_id);
+          await attachAndFocusSession(created.session_id);
         } else {
-          await switchSession(jump.sessionId, jump.blockId);
+          await attachAndFocusSession(jump.sessionId, jump.blockId);
         }
         return;
       }
 
       const curSid = activeSessionIdRef.current;
       if (curSid && list.some((s) => s.session_id === curSid)) {
-        await switchSession(curSid);
+        await attachAndFocusSession(curSid);
         return;
       }
 
@@ -278,12 +285,12 @@ export function useControlSession({
         updateActiveSessionId(boot.selected_session.view.session_id);
         setSessionView(boot.selected_session.view);
       } else if (list.length > 0) {
-        await switchSession(list[0].session_id);
+        await attachAndFocusSession(list[0].session_id);
       } else {
         const created = await ctrl.createSession('web-main');
         const after = await ctrl.listSessions();
         setSessions(after.sessions ?? []);
-        await switchSession(created.session_id);
+        await attachAndFocusSession(created.session_id);
       }
     };
 
@@ -492,7 +499,7 @@ export function useControlSession({
       setControlClient(null);
       ctrl.close();
     };
-  }, [selectedHostId, refreshView, switchSession, updateActiveSessionId]);
+  }, [selectedHostId, attachAndFocusSession, refreshView, updateActiveSessionId]);
 
   const activeWindow: WindowView | undefined = useMemo(() => {
     if (!sessionView?.windows?.length) return undefined;
@@ -573,14 +580,14 @@ export function useControlSession({
           const res = await controlRef.current!.createSession(label);
           const list = await controlRef.current!.listSessions();
           setSessions(list.sessions ?? []);
-          await switchSession(res.session_id);
+          await attachAndFocusSession(res.session_id);
         });
       } else {
         pendingJumpRef.current = { hostId, sessionId: '__create__', blockId: label };
         setSelectedHostId(hostId);
       }
     },
-    [navigateMobileTerminal, runControlAction, selectedHostId, setSelectedHostId, switchSession],
+    [attachAndFocusSession, navigateMobileTerminal, runControlAction, selectedHostId, setSelectedHostId],
   );
 
   const createSessionOnCurrentHost = useCallback(
@@ -592,12 +599,12 @@ export function useControlSession({
         const res = await ctrl.createSession(label?.trim() || undefined);
         const list = await ctrl.listSessions();
         setSessions(list.sessions ?? []);
-        await switchSession(res.session_id);
+        await attachAndFocusSession(res.session_id);
         created = true;
       });
       return created;
     },
-    [runControlAction, switchSession],
+    [attachAndFocusSession, runControlAction],
   );
 
   const jumpToAttention = useCallback(
