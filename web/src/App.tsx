@@ -143,7 +143,7 @@ export function App() {
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
   const coordRef = useRef<OwnershipCoordinator | null>(null);
-  const lastSizeRef = useRef<{ cols: number; rows: number }>({ cols: 120, rows: 36 });
+  const paneSizesRef = useRef<Record<string, { cols: number; rows: number }>>({});
   const pendingJumpRef = useRef<{ hostId: string; sessionId: string; blockId?: string } | null>(null);
 
   const ownershipMode = computeOwnershipAction(viewportWidth, viewOnlyLocked);
@@ -552,8 +552,11 @@ export function App() {
         activeBlockIds,
         viewportWidth,
         viewOnlyLocked,
-        lastSizeRef.current.cols,
-        lastSizeRef.current.rows,
+        120,
+        36,
+        undefined,
+        undefined,
+        paneSizesRef.current,
       )
       .catch(() => {});
   }, [activeSessionId, sessionView?.session_id, activeBlockIds.join(','), viewportWidth, viewOnlyLocked, isMobile, mobileScreen]);
@@ -740,12 +743,14 @@ export function App() {
   };
 
   const handleResizeFit = (blockId: string, cols: number, rows: number) => {
-    lastSizeRef.current = { cols, rows };
+    paneSizesRef.current[blockId] = { cols, rows };
     const ctrl = controlRef.current;
     const coord = coordRef.current;
     if (!ctrl || !coord || !activeSessionId) return;
     if (ownershipMode === 'owner') {
-      void coord.syncViewport(activeSessionId, [blockId], viewportWidth, viewOnlyLocked, cols, rows).catch(() => {});
+      void coord
+        .syncViewport(activeSessionId, [blockId], viewportWidth, viewOnlyLocked, cols, rows, undefined, undefined, paneSizesRef.current)
+        .catch(() => {});
     }
   };
 

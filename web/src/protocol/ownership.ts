@@ -6,6 +6,13 @@ export function computeOwnershipAction(_viewportWidth: number, viewOnlyLocked = 
   return viewOnlyLocked ? 'observer' : 'owner';
 }
 
+export interface BlockSize {
+  cols: number;
+  rows: number;
+  cellWidthPx?: number;
+  cellHeightPx?: number;
+}
+
 export interface OwnershipDeps {
   own: (sessionId: string, blockIds: string[]) => Promise<unknown>;
   disown: (sessionId: string, blockIds: string[]) => Promise<unknown>;
@@ -26,12 +33,26 @@ export interface OwnershipDeps {
 export class OwnershipCoordinator {
   private readonly deps: OwnershipDeps;
   private ownedBySession = new Map<string, Set<string>>();
+  private queueBySession = new Map<string, Promise<unknown>>();
+  private desiredModeBySession = new Map<string, OwnershipMode>();
 
   constructor(deps: OwnershipDeps) {
     this.deps = deps;
   }
 
-  async syncViewport(
+  private enqueue<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.queueBySession.get(sessionId) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    this.queueBySession.set(sessionId, next);
+    void next.finally(() => {
+      if (this.queueBySession.get(sessionId) === next) {
+        this.queueBySession.delete(sessionId);
+      }
+    });
+    return next;
+  }
+
+  syncViewport(
     sessionId: string,
     blockIds: string[],
     viewportWidth: number,
@@ -40,39 +61,56 @@ export class OwnershipCoordinator {
     rows: number,
     cellWidthPx?: number,
     cellHeightPx?: number,
+    sizesByBlock?: Record<string, BlockSize>,
   ): Promise<OwnershipMode> {
     const mode = computeOwnershipAction(viewportWidth, viewOnlyLocked);
-    const prevOwned = this.ownedBySession.get(sessionId) ?? new Set<string>();
+    this.desiredModeBySession.set(sessionId, mode);
 
-    if (mode === 'observer') {
-      if (prevOwned.size > 0) {
-        await this.deps.disown(sessionId, Array.from(prevOwned));
-        this.ownedBySession.delete(sessionId);
+    return this.enqueue(sessionId, async () => {
+      const prevOwned = this.ownedBySession.get(sessionId) ?? new Set<string>();
+
+      if (mode === 'observer' || this.desiredModeBySession.get(sessionId) !== 'owner') {
+        if (prevOwned.size > 0 && mode === 'observer') {
+          await this.deps.disown(sessionId, Array.from(prevOwned));
+          this.ownedBySession.delete(sessionId);
+        }
+        return 'observer';
       }
-      return 'observer';
-    }
 
-    const toClaim = blockIds.filter((id) => !prevOwned.has(id));
-    if (toClaim.length > 0) {
-      await this.deps.own(sessionId, toClaim);
-      const next = new Set(prevOwned);
-      for (const id of toClaim) next.add(id);
-      this.ownedBySession.set(sessionId, next);
-    }
-
-    for (const blockId of blockIds) {
-      if (cols > 0 && rows > 0) {
-        await this.deps.resize(sessionId, blockId, cols, rows, cellWidthPx, cellHeightPx);
+      const toClaim = blockIds.filter((id) => !prevOwned.has(id));
+      if (toClaim.length > 0) {
+        await this.deps.own(sessionId, toClaim);
+        const next = new Set(prevOwned);
+        for (const id of toClaim) next.add(id);
+        this.ownedBySession.set(sessionId, next);
       }
-    }
-    return 'owner';
+
+      if (this.desiredModeBySession.get(sessionId) !== 'owner') {
+        return 'observer';
+      }
+
+      for (const blockId of blockIds) {
+        const sz = sizesByBlock?.[blockId];
+        const c = sz?.cols ?? cols;
+        const r = sz?.rows ?? rows;
+        const cw = sz?.cellWidthPx ?? cellWidthPx;
+        const ch = sz?.cellHeightPx ?? cellHeightPx;
+        if (c > 0 && r > 0) {
+          await this.deps.resize(sessionId, blockId, c, r, cw, ch);
+        }
+      }
+      return 'owner';
+    });
   }
 
-  async releaseSession(sessionId: string): Promise<void> {
-    const owned = this.ownedBySession.get(sessionId);
-    if (owned && owned.size > 0) {
-      await this.deps.disown(sessionId, Array.from(owned));
-    }
-    this.ownedBySession.delete(sessionId);
+  releaseSession(sessionId: string): Promise<void> {
+    this.desiredModeBySession.set(sessionId, 'observer');
+    return this.enqueue(sessionId, async () => {
+      const owned = this.ownedBySession.get(sessionId);
+      if (owned && owned.size > 0) {
+        await this.deps.disown(sessionId, Array.from(owned));
+      }
+      this.ownedBySession.delete(sessionId);
+    });
   }
 }

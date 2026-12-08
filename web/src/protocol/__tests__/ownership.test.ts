@@ -22,4 +22,56 @@ describe('Auto-Fit ownership vs optional View-Only lock', () => {
     await coord.syncViewport('session:1', ['block:1'], 390, true, 45, 22, 9, 18);
     expect(disown).toHaveBeenCalledWith('session:1', ['block:1']);
   });
+
+  it('serializes concurrent owner->observer toggles so stale own() cannot leave session owned or resized', async () => {
+    let resolveOwn!: () => void;
+    const own = vi.fn(
+      () =>
+        new Promise<void>((res) => {
+          resolveOwn = res;
+        }),
+    );
+    const disown = vi.fn(async () => {});
+    const resize = vi.fn(async () => {});
+
+    const { OwnershipCoordinator } = await import('../ownership');
+    const coord = new OwnershipCoordinator({ own, disown, resize });
+
+    const p1 = coord.syncViewport('session:1', ['block:1'], 1440, false, 80, 24);
+    await vi.waitFor(() => expect(own).toHaveBeenCalledTimes(1));
+    const p2 = coord.syncViewport('session:1', ['block:1'], 1440, true, 80, 24);
+
+    resolveOwn();
+    await Promise.all([p1, p2]);
+
+    expect(disown).toHaveBeenCalledWith('session:1', ['block:1']);
+    expect(resize).not.toHaveBeenCalled();
+  });
+
+  it('resizes each split pane to its own fitted cols and rows', async () => {
+    const own = vi.fn(async () => {});
+    const disown = vi.fn(async () => {});
+    const resize = vi.fn(async () => {});
+
+    const { OwnershipCoordinator } = await import('../ownership');
+    const coord = new OwnershipCoordinator({ own, disown, resize });
+
+    await coord.syncViewport(
+      'session:1',
+      ['b:1', 'b:2'],
+      1440,
+      false,
+      80,
+      24,
+      undefined,
+      undefined,
+      {
+        'b:1': { cols: 80, rows: 40 },
+        'b:2': { cols: 50, rows: 40 },
+      },
+    );
+
+    expect(resize).toHaveBeenCalledWith('session:1', 'b:1', 80, 40, undefined, undefined);
+    expect(resize).toHaveBeenCalledWith('session:1', 'b:2', 50, 40, undefined, undefined);
+  });
 });
