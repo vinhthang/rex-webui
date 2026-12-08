@@ -265,4 +265,41 @@ describe('RexControlClient', () => {
 
     client.close();
   });
+
+  it('rejects in-flight RPCs, settles pending connect(), and emits closed when close() is called', async () => {
+    FakeWebSocket.instances = [];
+    const states: string[] = [];
+    const client = new RexControlClient({
+      url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+      WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+      onConnectionState: (st) => states.push(st),
+    });
+
+    // Case 1: close while connect() is awaiting welcome
+    const connectP = client.connect();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    client.close();
+    await expect(connectP).rejects.toThrow(/closed/i);
+    expect(states[states.length - 1]).toBe('closed');
+
+    // Case 2: close while an RPC is in-flight
+    const states2: string[] = [];
+    const client2 = new RexControlClient({
+      url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+      WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+      onConnectionState: (st) => states2.push(st),
+    });
+    const connectP2 = client2.connect();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    const ws2 = FakeWebSocket.instances[1];
+    await vi.waitFor(() => expect(ws2.sent).toHaveLength(1));
+    ws2.emitServer({ type: 'welcome', api_revision: 31, client: { resumed: false } });
+    await connectP2;
+
+    const inflight = client2.listSessions();
+    await vi.waitFor(() => expect(ws2.sent).toHaveLength(2));
+    client2.close();
+    await expect(inflight).rejects.toThrow(/closed/i);
+    expect(states2[states2.length - 1]).toBe('closed');
+  });
 });

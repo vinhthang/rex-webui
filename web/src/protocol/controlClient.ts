@@ -31,6 +31,7 @@ export class RexControlClient {
   private reconnectToken: string | undefined;
   private closedByUs = false;
   private welcomePromise: Promise<void> | null = null;
+  private welcomeReject: ((err: Error) => void) | null = null;
   private lastVisibilityProbeAt = 0;
   private probeTimer: number | undefined;
   public clientId: string | null = null;
@@ -52,6 +53,12 @@ export class RexControlClient {
       const ws = new this.WebSocketCtor(this.url, 'rex.control.v1');
       this.ws = ws;
       let welcomed = false;
+      this.welcomeReject = (err: Error) => {
+        if (!welcomed) {
+          welcomed = true;
+          reject(err);
+        }
+      };
 
       ws.onopen = () => {
         if (this.ws !== ws) return;
@@ -85,6 +92,7 @@ export class RexControlClient {
           this.clientId = msg.client?.client_id ?? this.clientId;
           this.lastSeq = 0;
           welcomed = true;
+          this.welcomeReject = null;
           this.onConnectionState?.('open');
           this.startVisibilityProbe();
           resolve();
@@ -115,6 +123,7 @@ export class RexControlClient {
         if (this.closedByUs) return;
         if (!welcomed) {
           this.welcomePromise = null;
+          this.welcomeReject = null;
           reject(new Error('control websocket handshake failed'));
         }
       };
@@ -123,6 +132,8 @@ export class RexControlClient {
         if (this.ws !== ws) return;
         this.ws = null;
         this.welcomePromise = null;
+        this.welcomeReject = null;
+        this.stopVisibilityProbe();
         for (const p of this.pending.values()) {
           p.reject(new Error(`control websocket closed (${ev.code})`));
         }
@@ -130,7 +141,7 @@ export class RexControlClient {
         if (!welcomed && !this.closedByUs) {
           reject(new Error(`control websocket closed before welcome (${ev.code})`));
         } else if (!welcomed && this.closedByUs) {
-          resolve();
+          reject(new Error('control client closed'));
         }
         if (this.closedByUs) {
           this.onConnectionState?.('closed', ev.reason);
@@ -149,9 +160,19 @@ export class RexControlClient {
     const ws = this.ws;
     this.ws = null;
     this.welcomePromise = null;
+    const wReject = this.welcomeReject;
+    this.welcomeReject = null;
+    for (const p of this.pending.values()) {
+      p.reject(new Error('control client closed'));
+    }
+    this.pending.clear();
+    if (wReject) {
+      wReject(new Error('control client closed'));
+    }
     if (ws) {
       ws.close(1000, 'client closed');
     }
+    this.onConnectionState?.('closed', 'client closed');
   }
 
   async call<T = any>(method: string, payload: Record<string, unknown> = {}): Promise<T> {
