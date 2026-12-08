@@ -428,6 +428,16 @@ func EncodeModule() []byte {
 			b.WriteByte(opI32Const)
 			b.Write(appendSLEB(nil, v))
 		}
+		// Zero output dimensions up front so streams without tagTerminal never leak stale memory
+		b.Write([]byte{opLocalGet, 2})
+		i32c(0)
+		b.Write([]byte{opI32Store})
+		b.Write(memArg(0, 0))
+		b.Write([]byte{opLocalGet, 3})
+		i32c(0)
+		b.Write([]byte{opI32Store})
+		b.Write(memArg(0, 0))
+
 		// Step 1: check magic prefix up to min(8, totalLen) using bytes at static addr 2048 ("GHOSTSNP")
 		// i = 0
 		i32c(0)

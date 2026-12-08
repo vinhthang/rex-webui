@@ -78,4 +78,21 @@ func TestScanGHOSTSNPRejectsCorruptedCRCAndBadMagic(t *testing.T) {
 	if err != nil || truncLen != 0 {
 		t.Fatalf("expected (0, nil) for incomplete prefix, got (%d, %v)", truncLen, err)
 	}
+
+	// Stream with no tag=1 terminal record should return 0x0 dims cleanly
+	castagnoli := crc32.MakeTable(crc32.Castagnoli)
+	var noTerm bytes.Buffer
+	noTerm.WriteString("GHOSTSNP")
+	_ = binary.Write(&noTerm, binary.LittleEndian, uint16(1))
+	var finHdr [10]byte
+	binary.LittleEndian.PutUint16(finHdr[0:2], 6)
+	binary.LittleEndian.PutUint32(finHdr[2:6], 0)
+	c := crc32.New(castagnoli)
+	_, _ = c.Write(finHdr[0:6])
+	binary.LittleEndian.PutUint32(finHdr[6:10], c.Sum32())
+	noTerm.Write(finHdr[:])
+	noTermRes, err := wasmcodec.ScanGHOSTSNPGo(noTerm.Bytes())
+	if err != nil || noTermRes.Cols != 0 || noTermRes.Rows != 0 {
+		t.Fatalf("expected (0, 0, nil) without tag=1, got (%+v, %v)", noTermRes, err)
+	}
 }
