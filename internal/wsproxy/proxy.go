@@ -3,6 +3,7 @@ package wsproxy
 import (
 	"context"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"strings"
@@ -28,7 +29,8 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, dialFn DialUpstreamFn, up
 	ctx := r.Context()
 	rawConn, err := dialFn(ctx)
 	if err != nil {
-		http.Error(w, "upstream rex dial failed: "+err.Error(), http.StatusBadGateway)
+		log.Printf("wsproxy upstream dial failed (%s): %v", upstreamPath, err)
+		http.Error(w, "upstream connection failed", http.StatusBadGateway)
 		return
 	}
 
@@ -42,7 +44,8 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, dialFn DialUpstreamFn, up
 	})
 	if err != nil {
 		_ = rawConn.Close()
-		http.Error(w, "upstream rex websocket handshake failed: "+err.Error(), http.StatusBadGateway)
+		log.Printf("wsproxy upstream handshake failed (%s): %v", upstreamPath, err)
+		http.Error(w, "upstream connection failed", http.StatusBadGateway)
 		return
 	}
 
@@ -83,8 +86,10 @@ func pump(ctx context.Context, src, dst *websocket.Conn) {
 		typ, data, err := src.Read(ctx)
 		if err != nil {
 			code := websocket.CloseStatus(err)
-			if code != -1 {
+			if isValidWireCloseCode(code) {
 				_ = dst.Close(code, "")
+			} else if code == websocket.StatusNoStatusRcvd {
+				_ = dst.Close(websocket.StatusNormalClosure, "")
 			} else {
 				_ = dst.CloseNow()
 			}
@@ -99,6 +104,13 @@ func pump(ctx context.Context, src, dst *websocket.Conn) {
 			return
 		}
 	}
+}
+
+func isValidWireCloseCode(code websocket.StatusCode) bool {
+	return code == websocket.StatusNormalClosure ||
+		(code >= 1001 && code <= 1003) ||
+		(code >= 1007 && code <= 1014) ||
+		(code >= 3000 && code <= 4999)
 }
 
 func requestedSubprotocols(vals []string) []string {
