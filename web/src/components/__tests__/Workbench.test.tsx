@@ -744,9 +744,11 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       expect(screen.getByTestId('mobile-host-gce10')).toBeInTheDocument();
 
       fireEvent.click(screen.getByTestId('mobile-session-arm10-study'));
-      await vi.waitFor(() => expect(screen.getByTestId('mobile-terminal-header')).toBeInTheDocument());
-      expect(screen.getByTestId('mobile-composer-input')).toBeInTheDocument();
-      expect(screen.getByTestId('mobile-composer-send')).toBeInTheDocument();
+      await vi.waitFor(() => {
+        expect(screen.getByTestId('mobile-terminal-header')).toBeInTheDocument();
+        expect(screen.getByTestId('mobile-composer-input')).toBeInTheDocument();
+        expect(screen.getByTestId('mobile-composer-send')).toBeInTheDocument();
+      });
       expect(container.querySelector('.pane-header')).toBeNull();
       expect(container.querySelector('.window-tabs')).toBeNull();
 
