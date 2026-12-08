@@ -265,4 +265,138 @@ describe('RexControlClient', () => {
 
     client.close();
   });
+
+  it('rejects in-flight RPCs, settles pending connect(), and emits closed when close() is called', async () => {
+    FakeWebSocket.instances = [];
+    const states: string[] = [];
+    const client = new RexControlClient({
+      url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+      WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+      onConnectionState: (st) => states.push(st),
+    });
+
+    // Case 1: close while connect() is awaiting welcome
+    const connectP = client.connect();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    client.close();
+    await expect(connectP).rejects.toThrow(/closed/i);
+    expect(states[states.length - 1]).toBe('closed');
+
+    // Case 2: close while an RPC is in-flight
+    const states2: string[] = [];
+    const client2 = new RexControlClient({
+      url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+      WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+      onConnectionState: (st) => states2.push(st),
+    });
+    const connectP2 = client2.connect();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    const ws2 = FakeWebSocket.instances[1];
+    await vi.waitFor(() => expect(ws2.sent).toHaveLength(1));
+    ws2.emitServer({ type: 'welcome', api_revision: 31, client: { resumed: false } });
+    await connectP2;
+
+    const inflight = client2.listSessions();
+    await vi.waitFor(() => expect(ws2.sent).toHaveLength(2));
+    client2.close();
+    await expect(inflight).rejects.toThrow(/closed/i);
+    expect(states2[states2.length - 1]).toBe('closed');
+  });
+
+  it('schedules exponential-backoff reconnect after unexpected socket close, stops probe while disconnected, and invokes onReconnect', async () => {
+    vi.useFakeTimers();
+    try {
+      FakeWebSocket.instances = [];
+      const states: string[] = [];
+      let reconnectCount = 0;
+      const clearSpy = vi.spyOn(window, 'clearInterval');
+
+      const client = new RexControlClient({
+        url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+        WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+        onConnectionState: (st) => states.push(st),
+        onReconnect: () => {
+          reconnectCount++;
+        },
+        reconnectBaseMs: 250,
+        reconnectMaxMs: 1000,
+      });
+
+      const p1 = client.connect();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      const ws1 = FakeWebSocket.instances[0];
+      ws1.emitServer({ type: 'welcome', api_revision: 31, client: { resumed: false, reconnect_token: 'tok-r1' } });
+      await p1;
+      expect(reconnectCount).toBe(0);
+
+      // Unexpected close triggers 'reconnecting', stops probe interval, and schedules 250ms retry
+      ws1.close(1006, 'network drop');
+      expect(clearSpy).toHaveBeenCalled();
+      expect(states[states.length - 1]).toBe('reconnecting');
+      expect(FakeWebSocket.instances).toHaveLength(1);
+
+      await vi.advanceTimersByTimeAsync(200);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+
+      await vi.advanceTimersByTimeAsync(60);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      const ws2 = FakeWebSocket.instances[1];
+      const hello2 = JSON.parse(ws2.sent[0]);
+      expect(hello2.reconnect_token).toBe('tok-r1');
+
+      // Fail second handshake -> next backoff doubles to 500ms
+      ws2.close(1006, 'still down');
+      await vi.advanceTimersByTimeAsync(450);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(60);
+      expect(FakeWebSocket.instances).toHaveLength(3);
+
+      const ws3 = FakeWebSocket.instances[2];
+      ws3.emitServer({ type: 'welcome', api_revision: 31, client: { resumed: true, reconnect_token: 'tok-r2' } });
+      expect(reconnectCount).toBe(1);
+      expect(states[states.length - 1]).toBe('open');
+
+      // Calling close() during pending backoff cancels any future reconnect
+      ws3.close(1006, 'drop again');
+      client.close();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(FakeWebSocket.instances).toHaveLength(3);
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it('continues blob_read pagination when server assigns blob id 0', async () => {
+    FakeWebSocket.instances = [];
+    const client = new RexControlClient({
+      url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+      WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+    });
+    const connectP = client.connect();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0];
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(1));
+    ws.emitServer({ type: 'welcome', api_revision: 31, client: { resumed: false } });
+    await connectP;
+
+    const fmtP = client.terminalFormatText('session:1', 'block:1');
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(2));
+    const req1 = JSON.parse(ws.sent[1]);
+    ws.emitServer({ type: 'response', id: req1.id, seq: 1, payload: { content: 'part1-', id: 0, eof: false } });
+
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(3));
+    const req2 = JSON.parse(ws.sent[2]);
+    expect(req2.method).toBe('com.superlogical.terminal.blob_read');
+    ws.emitServer({ type: 'response', id: req2.id, seq: 2, payload: { content: 'part2-', id: 0, eof: false } });
+
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(4));
+    const req3 = JSON.parse(ws.sent[3]);
+    expect(req3.method).toBe('com.superlogical.terminal.blob_read');
+    ws.emitServer({ type: 'response', id: req3.id, seq: 3, payload: { content: 'part3', id: 0, eof: true } });
+
+    await expect(fmtP).resolves.toBe('part1-part2-part3');
+    client.close();
+  });
 });

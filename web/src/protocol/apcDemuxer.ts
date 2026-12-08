@@ -75,7 +75,16 @@ const APC_OPEN_ESC = 0x1b;
 const APC_OPEN_UNDERSCORE = 0x5f;
 const APC_ST_BACKSLASH = 0x5c;
 const REX1_PREFIX = 'rex1;';
+const REX1_BYTES = [0x72, 0x65, 0x78, 0x31, 0x3b];
 const MAX_APC_BYTES = 1024 * 1024;
+
+function hasRex1Prefix(buf: number[]): boolean {
+  if (buf.length < REX1_BYTES.length) return false;
+  for (let i = 0; i < REX1_BYTES.length; i++) {
+    if (buf[i] !== REX1_BYTES[i]) return false;
+  }
+  return true;
+}
 
 /**
  * Streaming ESC _ rex1;<nonce>;<json> ESC \ demuxer.
@@ -86,7 +95,7 @@ export class RexApcDemuxer {
   private readonly expectedPrefix: string;
   private readonly onMessage: (msg: RexApcMessage) => void;
   private readonly onVtData: (bytes: Uint8Array) => void;
-  private state: 'ground' | 'esc' | 'apc' | 'apc_esc' = 'ground';
+  private state: 'ground' | 'esc' | 'apc' | 'apc_esc' | 'apc_discard' | 'apc_discard_esc' = 'ground';
   private apcBuf: number[] = [];
   private vtOut: number[] = [];
 
@@ -135,6 +144,10 @@ export class RexApcDemuxer {
           } else {
             if (this.apcBuf.length < MAX_APC_BYTES) {
               this.apcBuf.push(b);
+            } else if (hasRex1Prefix(this.apcBuf)) {
+              // Drop oversized rex1; APC silently until ST rather than leaking raw escape bytes
+              this.apcBuf.length = 0;
+              this.state = 'apc_discard';
             } else {
               // Abort oversized unknown APC and emit as VT safely
               this.flushRawApc(b);
@@ -150,12 +163,36 @@ export class RexApcDemuxer {
           } else if (b === APC_OPEN_ESC) {
             if (this.apcBuf.length < MAX_APC_BYTES) {
               this.apcBuf.push(APC_OPEN_ESC);
+            } else if (hasRex1Prefix(this.apcBuf)) {
+              this.apcBuf.length = 0;
+              this.state = 'apc_discard_esc';
             }
           } else {
             if (this.apcBuf.length + 2 <= MAX_APC_BYTES) {
               this.apcBuf.push(APC_OPEN_ESC, b);
+              this.state = 'apc';
+            } else if (hasRex1Prefix(this.apcBuf)) {
+              this.apcBuf.length = 0;
+              this.state = 'apc_discard';
+            } else {
+              this.flushRawApc(APC_OPEN_ESC);
+              this.vtOut.push(b);
+              this.state = 'ground';
             }
-            this.state = 'apc';
+          }
+          break;
+
+        case 'apc_discard':
+          if (b === APC_OPEN_ESC) {
+            this.state = 'apc_discard_esc';
+          }
+          break;
+
+        case 'apc_discard_esc':
+          if (b === APC_ST_BACKSLASH) {
+            this.state = 'ground';
+          } else if (b !== APC_OPEN_ESC) {
+            this.state = 'apc_discard';
           }
           break;
       }

@@ -10,6 +10,8 @@ class MockBytesWS {
   onerror: (() => void) | null = null;
   sent: Uint8Array[] = [];
   closedCode: number | null = null;
+  bufferedAmount = 0;
+  readyState = 1;
 
   constructor(_url: string, _proto: string) {
     MockBytesWS.last = this;
@@ -76,6 +78,67 @@ describe('rex.data.bytes.v1 upload & download', () => {
     await vi.waitFor(() => expect(ws.sent).toHaveLength(3));
     expect(new TextDecoder().decode(ws.sent[1])).toBe('abc123');
     expect(ws.sent[2].length).toBe(0); // mandatory empty binary half-close!
+    ws.close(1000, '');
+    await p;
+  });
+
+  it('rejects and closes socket when welcome frame is malformed', async () => {
+    MockBytesWS.last = null;
+    const dlP = downloadRexFile({
+      wsUrl: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      ticket: 'AAECAwQFBgcICQoLDA0ODw',
+      WebSocketCtor: MockBytesWS as unknown as typeof WebSocket,
+    });
+    await vi.waitFor(() => expect(MockBytesWS.last?.sent).toHaveLength(1));
+    const dlWs = MockBytesWS.last!;
+    dlWs.emit(new Uint8Array([0xff]));
+    await expect(dlP).rejects.toThrow();
+    expect(dlWs.closedCode).toBe(1002);
+
+    MockBytesWS.last = null;
+    const upP = uploadRexFileBatch({
+      wsUrl: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      files: [{ file: new File(['abc'], 'a.txt'), ticket: 'AAECAwQFBgcICQoLDA0ODw' }],
+      WebSocketCtor: MockBytesWS as unknown as typeof WebSocket,
+    });
+    await vi.waitFor(() => expect(MockBytesWS.last?.sent).toHaveLength(1));
+    const upWs = MockBytesWS.last!;
+    upWs.emit(new Uint8Array([0xff]));
+    await expect(upP).rejects.toThrow();
+    expect(upWs.closedCode).toBe(1002);
+  });
+
+  it('streams upload slices with bufferedAmount backpressure', async () => {
+    MockBytesWS.last = null;
+    const payload = new Uint8Array(192 * 1024); // 3 x 64 KiB chunks
+    const file = new File([payload], 'big.bin');
+    const p = uploadRexFileBatch({
+      wsUrl: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      files: [{ file, ticket: 'AAECAwQFBgcICQoLDA0ODw' }],
+      WebSocketCtor: MockBytesWS as unknown as typeof WebSocket,
+    });
+
+    await vi.waitFor(() => expect(MockBytesWS.last?.sent).toHaveLength(1));
+    const ws = MockBytesWS.last!;
+    const origSend = ws.send.bind(ws);
+    ws.send = (data) => {
+      origSend(data);
+      if (ws.sent.length === 2) {
+        // After first 64KiB chunk, simulate full socket write buffer (> 1 MiB)
+        ws.bufferedAmount = 2 * 1024 * 1024;
+      }
+    };
+
+    ws.emit(welcome32());
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(2));
+    // Give microtasks/timers a moment: upload must pause while bufferedAmount > 1 MiB
+    await new Promise((r) => setTimeout(r, 40));
+    expect(ws.sent).toHaveLength(2);
+
+    // Drain buffer -> remaining 2 chunks + 0-byte half-close frame should complete
+    ws.bufferedAmount = 0;
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(5));
+    expect(ws.sent[4].length).toBe(0);
     ws.close(1000, '');
     await p;
   });

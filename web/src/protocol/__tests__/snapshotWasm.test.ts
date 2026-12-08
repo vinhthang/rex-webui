@@ -59,6 +59,29 @@ export function encodeTestSnapshot(cols: number, rows: number, extraPayload: Uin
   return new Uint8Array(parts);
 }
 
+function encodeSnapshotWithoutTerminal(extraPayload: Uint8Array): Uint8Array {
+  const parts: number[] = [];
+  const pushU16 = (v: number) => parts.push(v & 0xff, (v >>> 8) & 0xff);
+  const pushU32 = (v: number) => parts.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+  for (const ch of 'GHOSTSNP') parts.push(ch.charCodeAt(0));
+  pushU16(1);
+  const pushRecord = (tag: number, payload: Uint8Array) => {
+    const hdrPayload = new Uint8Array(6 + payload.length);
+    const dv = new DataView(hdrPayload.buffer);
+    dv.setUint16(0, tag, true);
+    dv.setUint32(2, payload.length, true);
+    hdrPayload.set(payload, 6);
+    const sum = crc32c(hdrPayload);
+    pushU16(tag);
+    pushU32(payload.length);
+    pushU32(sum);
+    for (const b of payload) parts.push(b);
+  };
+  if (extraPayload.length > 0) pushRecord(2, extraPayload);
+  pushRecord(6, new Uint8Array(0));
+  return new Uint8Array(parts);
+}
+
 describe('snapshotWasm GHOSTSNP decoder', () => {
   it('verifies CRC32C via WASM and splits snapshot from trailing live VT bytes without dropping a byte', async () => {
     const wasmBytes = readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm'));
@@ -97,6 +120,26 @@ describe('snapshotWasm GHOSTSNP decoder', () => {
     const nonSnapshot = new TextEncoder().encode('\x1b[2Jhello');
     const badMagic = splitSnapshotPrefix(codec, nonSnapshot);
     expect(badMagic.status).toBe('not_snapshot');
+    expect(codec.activeAllocs()).toBe(0);
+  });
+
+  it('returns 0x0 cols and rows when GHOSTSNP stream omits tag=1 terminal record after dirtying scratch memory', async () => {
+    const wasmBytes = readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm'));
+    const codec = await loadSnapshotWasm(wasmBytes);
+
+    // Dirty the exact bump-allocated output slot by scanning a snapshot with 140x44 first
+    const snapWithTerm = encodeTestSnapshot(140, 44, new Uint8Array([1, 2, 3, 4]));
+    const first = splitSnapshotPrefix(codec, snapWithTerm);
+    expect(first.status).toBe('complete');
+
+    // Now scan an identical-length snapshot that omits tag=1 (only tag=2 + tag=6)
+    const snapNoTerm = encodeSnapshotWithoutTerminal(new Uint8Array(14));
+    const second = splitSnapshotPrefix(codec, snapNoTerm);
+    expect(second.status).toBe('complete');
+    if (second.status === 'complete') {
+      expect(second.cols).toBe(0);
+      expect(second.rows).toBe(0);
+    }
     expect(codec.activeAllocs()).toBe(0);
   });
 });
