@@ -1,10 +1,12 @@
 package rexconn
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -27,6 +29,8 @@ type Options struct {
 	SessionTimeout    time.Duration
 	KeepaliveInterval time.Duration
 	KeepaliveTimeout  time.Duration
+	SSHBinary         string
+	CurrentUserFn     func() (string, error)
 }
 
 type pooledClient struct {
@@ -60,6 +64,18 @@ func NewManagerWithOptions(authSSH config.AuthSSHConfig, opts Options) (*Manager
 	}
 	if opts.KeepaliveTimeout <= 0 {
 		opts.KeepaliveTimeout = 10 * time.Second
+	}
+	if opts.SSHBinary == "" {
+		opts.SSHBinary = "ssh"
+	}
+	if opts.CurrentUserFn == nil {
+		opts.CurrentUserFn = func() (string, error) {
+			cur, err := user.Current()
+			if err != nil {
+				return "", err
+			}
+			return cur.Username, nil
+		}
 	}
 	m := &Manager{
 		authSSH:    authSSH,
@@ -151,7 +167,7 @@ func (m *Manager) Dial(ctx context.Context, host config.HostSpec) (net.Conn, err
 		if u.User != nil && u.User.Username() != "" {
 			alias = u.User.Username() + "@" + alias
 		}
-		return dialSSHExec(ctx, alias, rexBin)
+		return dialSSHExec(ctx, m.opts.SSHBinary, host.ID, alias, rexBin)
 	case "ssh":
 		return m.dialSSHNative(ctx, host, u, rexBin)
 	default:
@@ -175,9 +191,12 @@ func (m *Manager) dialSSHNative(ctx context.Context, host config.HostSpec, u *ur
 		username = u.User.Username()
 	}
 	if username == "" {
-		if cur, err := user.Current(); err == nil {
-			username = cur.Username
+		if curName, curErr := m.opts.CurrentUserFn(); curErr == nil {
+			username = curName
 		}
+	}
+	if username == "" {
+		return nil, errors.New("ssh endpoint must specify username (e.g. ssh://user@host)")
 	}
 
 	client, err := m.getOrConnectSSH(ctx, host.ID, addr, username)
@@ -210,7 +229,7 @@ func (m *Manager) dialSSHNative(ctx context.Context, host config.HostSpec, u *ur
 		_ = sess.Close()
 		return nil, err
 	}
-	cmd := rexBin + " __internal dial-stdio"
+	cmd := shellSingleQuote(rexBin) + " __internal dial-stdio"
 	if err := sess.Start(cmd); err != nil {
 		_ = stdin.Close()
 		_ = sess.Close()
@@ -391,9 +410,35 @@ func (m *Manager) dropSSHClient(hostID string, client *ssh.Client) {
 	}
 }
 
-func dialSSHExec(ctx context.Context, alias, rexBin string) (net.Conn, error) {
+type limitedBuffer struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	limit int
+}
+
+func (lb *limitedBuffer) Write(p []byte) (int, error) {
+	lb.mu.Lock()
+	defer lb.mu.Unlock()
+	rem := lb.limit - lb.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			lb.buf.Write(p)
+		} else {
+			lb.buf.Write(p[:rem])
+		}
+	}
+	return len(p), nil
+}
+
+func (lb *limitedBuffer) String() string {
+	lb.mu.Lock()
+	defer lb.mu.Unlock()
+	return lb.buf.String()
+}
+
+func dialSSHExec(ctx context.Context, sshBin, hostID, alias, rexBin string) (net.Conn, error) {
 	remoteCmd := fmt.Sprintf("export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\" && exec %s __internal dial-stdio", shellSingleQuote(rexBin))
-	cmd := exec.Command("ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-T", alias, remoteCmd)
+	cmd := exec.Command(sshBin, "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-T", "--", alias, remoteCmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -403,28 +448,54 @@ func dialSSHExec(ctx context.Context, alias, rexBin string) (net.Conn, error) {
 		_ = stdin.Close()
 		return nil, err
 	}
+	stderrBuf := &limitedBuffer{limit: 4096}
+	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		return nil, fmt.Errorf("ssh-exec start %s: %w", alias, err)
+	}
+
+	var waitOnce sync.Once
+	var waitErr error
+	waitDone := make(chan struct{})
+	waitCmd := func() {
+		waitOnce.Do(func() {
+			waitErr = cmd.Wait()
+			if waitErr != nil {
+				if diag := strings.TrimSpace(stderrBuf.String()); diag != "" {
+					log.Printf("ssh-exec host=%s alias=%s failed (%v): %s", hostID, alias, waitErr, diag)
+				}
+			}
+			close(waitDone)
+		})
 	}
 
 	var closeOnce sync.Once
 	conn := &stdioConn{
 		r: stdout,
 		w: stdin,
+		eofErrFn: func() error {
+			waitCmd()
+			if waitErr != nil {
+				if diag := strings.TrimSpace(stderrBuf.String()); diag != "" {
+					return fmt.Errorf("ssh-exec %s: %w: %s", alias, waitErr, diag)
+				}
+				return fmt.Errorf("ssh-exec %s: %w", alias, waitErr)
+			}
+			return io.EOF
+		},
 		closeFn: func() error {
 			var ret error
 			closeOnce.Do(func() {
 				_ = stdin.Close()
-				done := make(chan error, 1)
-				go func() { done <- cmd.Wait() }()
+				go waitCmd()
 				select {
-				case <-done:
+				case <-waitDone:
 				case <-time.After(150 * time.Millisecond):
 					if cmd.Process != nil {
 						_ = cmd.Process.Kill()
 					}
-					<-done
+					<-waitDone
 				}
 			})
 			return ret
@@ -439,15 +510,22 @@ func shellSingleQuote(s string) string {
 }
 
 type stdioConn struct {
-	r       io.Reader
-	w       io.WriteCloser
-	closeFn func() error
-	once    sync.Once
-	closed  bool
-	mu      sync.Mutex
+	r        io.Reader
+	w        io.WriteCloser
+	eofErrFn func() error
+	closeFn  func() error
+	once     sync.Once
+	closed   bool
+	mu       sync.Mutex
 }
 
-func (s *stdioConn) Read(p []byte) (int, error)  { return s.r.Read(p) }
+func (s *stdioConn) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err == io.EOF && s.eofErrFn != nil {
+		return n, s.eofErrFn()
+	}
+	return n, err
+}
 func (s *stdioConn) Write(p []byte) (int, error) { return s.w.Write(p) }
 
 func (s *stdioConn) Close() error {
