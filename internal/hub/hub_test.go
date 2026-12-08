@@ -3,6 +3,7 @@ package hub_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -293,4 +294,239 @@ func TestHubRemovesAttentionOnPluralIDsPayload(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("expected plural program_status_removed to clear attention (sawOnline=%v): %+v", sawOnline, h.Snapshot())
+}
+
+func TestHubMarksHostDegradedWhenPingUnanswered(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rex.control.v1"}})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		var hello map[string]any
+		if err := wsjson.Read(r.Context(), conn, &hello); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{"type": "welcome", "api_revision": 31})
+
+		var req struct {
+			ID     string `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := wsjson.Read(r.Context(), conn, &req); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{
+			"type":    "response",
+			"id":      req.ID,
+			"seq":     0,
+			"payload": map[string]any{"sessions": []map[string]any{{"session_id": "s1", "label": "work"}}},
+		})
+		// Simulate blackholed half-open socket: stop reading so pings are never answered
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	dialer := func(ctx context.Context, _ config.HostSpec) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	}
+
+	h := hub.NewWithOptions([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, dialer, hub.Options{
+		PingInterval: 60 * time.Millisecond,
+		PingTimeout:  60 * time.Millisecond,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go h.Run(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	sawOnline := false
+	for time.Now().Before(deadline) {
+		st := h.Snapshot().Hosts[0]
+		if st.Status == "online" {
+			sawOnline = true
+		} else if sawOnline && st.Status == "degraded" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected online -> degraded on unanswered ping (sawOnline=%v), got %+v", sawOnline, h.Snapshot().Hosts[0])
+}
+
+func TestSubscriberAlwaysReceivesLatestSnapshot(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rex.control.v1"}})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		var hello map[string]any
+		if err := wsjson.Read(r.Context(), conn, &hello); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{"type": "welcome", "api_revision": 31})
+
+		var req struct {
+			ID     string `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := wsjson.Read(r.Context(), conn, &req); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{
+			"type":    "response",
+			"id":      req.ID,
+			"seq":     0,
+			"payload": map[string]any{"sessions": []map[string]any{}},
+		})
+		for i := 1; i <= 20; i++ {
+			_ = wsjson.Write(r.Context(), conn, map[string]any{
+				"type": "event",
+				"seq":  i,
+				"payload": map[string]any{
+					"type": "session_created",
+					"payload": map[string]any{
+						"session": map[string]any{
+							"session_id": fmt.Sprintf("session:%d", i),
+							"label":      fmt.Sprintf("s-%d", i),
+						},
+					},
+				},
+			})
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	dialer := func(ctx context.Context, _ config.HostSpec) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	}
+
+	h := hub.New([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, dialer)
+	ch, unsub := h.Subscribe()
+	defer unsub()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go h.Run(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap := h.Snapshot(); len(snap.Hosts) == 1 && snap.Hosts[0].SessionCount == 20 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := h.Snapshot().Hosts[0].SessionCount; got != 20 {
+		t.Fatalf("hub did not reach 20 sessions, got %d", got)
+	}
+
+	var last hub.FleetSnapshot
+	var count int
+	for {
+		select {
+		case s := <-ch:
+			last = s
+			count++
+		default:
+			if count == 0 {
+				t.Fatal("expected at least 1 queued snapshot on subscriber channel")
+			}
+			if last.Hosts[0].SessionCount != 20 {
+				t.Fatalf("slow subscriber received stale SessionCount=%d, want 20", last.Hosts[0].SessionCount)
+			}
+			return
+		}
+	}
+}
+
+func TestHubIgnoresInvalidEventsAndDefaultsPingTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rex.control.v1"}})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		var hello map[string]any
+		if err := wsjson.Read(r.Context(), conn, &hello); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{"type": "welcome", "api_revision": 31})
+
+		var req struct {
+			ID     string `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := wsjson.Read(r.Context(), conn, &req); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{
+			"type":    "response",
+			"id":      req.ID,
+			"seq":     0,
+			"payload": map[string]any{"sessions": []map[string]any{}},
+		})
+		// Empty session_id should not notify or append a blank session
+		_ = wsjson.Write(r.Context(), conn, map[string]any{
+			"type": "event",
+			"seq":  1,
+			"payload": map[string]any{
+				"type":    "session_created",
+				"payload": map[string]any{"session": map[string]any{"session_id": ""}},
+			},
+		})
+		// Unknown event should not notify
+		_ = wsjson.Write(r.Context(), conn, map[string]any{
+			"type":    "event",
+			"seq":     2,
+			"payload": map[string]any{"type": "noop_event", "payload": map[string]any{}},
+		})
+		// Keep reading so pings succeed cleanly
+		for {
+			var dummy map[string]any
+			if err := wsjson.Read(r.Context(), conn, &dummy); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	dialer := func(ctx context.Context, _ config.HostSpec) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	}
+
+	// PingTimeout=0 must default to 10s (not 0) so healthy server stays online
+	h := hub.NewWithOptions([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, dialer, hub.Options{
+		PingInterval: 30 * time.Millisecond,
+		PingTimeout:  0,
+	})
+	ch, unsub := h.Subscribe()
+	defer unsub()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	go h.Run(ctx)
+
+	select {
+	case snap := <-ch:
+		if snap.Hosts[0].Status != "online" {
+			t.Fatalf("expected online snapshot, got %+v", snap.Hosts[0])
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial online snapshot")
+	}
+
+	// Drain any spurious notifications after invalid events; host must stay online with 0 sessions
+	time.Sleep(120 * time.Millisecond)
+	select {
+	case extra := <-ch:
+		t.Fatalf("unexpected notification on invalid/empty events: %+v", extra)
+	default:
+	}
+	if snap := h.Snapshot(); snap.Hosts[0].Status != "online" || snap.Hosts[0].SessionCount != 0 {
+		t.Fatalf("unexpected host state: %+v", snap.Hosts[0])
+	}
 }

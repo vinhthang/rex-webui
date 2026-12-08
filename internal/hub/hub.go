@@ -54,9 +54,15 @@ type FleetSnapshot struct {
 	Attention []AttentionItem `json:"attention"`
 }
 
+type Options struct {
+	PingInterval time.Duration
+	PingTimeout  time.Duration
+}
+
 type Hub struct {
 	specs     []config.HostSpec
 	dial      DialFunc
+	opts      Options
 	mu        sync.RWMutex
 	hosts     map[string]HostState
 	attention map[string]AttentionItem
@@ -66,6 +72,16 @@ type Hub struct {
 }
 
 func New(specs []config.HostSpec, dial DialFunc) *Hub {
+	return NewWithOptions(specs, dial, Options{})
+}
+
+func NewWithOptions(specs []config.HostSpec, dial DialFunc, opts Options) *Hub {
+	if opts.PingInterval <= 0 {
+		opts.PingInterval = 20 * time.Second
+	}
+	if opts.PingTimeout <= 0 {
+		opts.PingTimeout = 10 * time.Second
+	}
 	hosts := make(map[string]HostState, len(specs))
 	for _, s := range specs {
 		hosts[s.ID] = HostState{
@@ -78,6 +94,7 @@ func New(specs []config.HostSpec, dial DialFunc) *Hub {
 	return &Hub{
 		specs:     append([]config.HostSpec(nil), specs...),
 		dial:      dial,
+		opts:      opts,
 		hosts:     hosts,
 		attention: make(map[string]AttentionItem),
 		subs:      make(map[chan FleetSnapshot]struct{}),
@@ -118,7 +135,7 @@ func (h *Hub) Snapshot() FleetSnapshot {
 }
 
 func (h *Hub) Subscribe() (<-chan FleetSnapshot, func()) {
-	ch := make(chan FleetSnapshot, 8)
+	ch := make(chan FleetSnapshot, 1)
 	h.subsMu.Lock()
 	h.subs[ch] = struct{}{}
 	h.subsMu.Unlock()
@@ -135,10 +152,14 @@ func (h *Hub) notify() {
 	h.subsMu.Lock()
 	defer h.subsMu.Unlock()
 	for ch := range h.subs {
+		// Evict any unread older snapshot so slow SSE clients always get the latest state.
+		select {
+		case <-ch:
+		default:
+		}
 		select {
 		case ch <- snap:
 		default:
-			// Coalesce bursty updates for slow SSE clients
 		}
 	}
 }
@@ -216,8 +237,37 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error 
 		_ = rawConn.Close()
 		return err
 	}
-	defer ws.CloseNow()
 	ws.SetReadLimit(4 * 1024 * 1024)
+
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	var pingWg sync.WaitGroup
+	defer func() {
+		sessCancel()
+		_ = ws.CloseNow()
+		pingWg.Wait()
+	}()
+
+	pingWg.Add(1)
+	go func() {
+		defer pingWg.Done()
+		ticker := time.NewTicker(h.opts.PingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sessCtx.Done():
+				return
+			case <-ticker.C:
+				pCtx, pCancel := context.WithTimeout(sessCtx, h.opts.PingTimeout)
+				pErr := ws.Ping(pCtx)
+				pCancel()
+				if pErr != nil {
+					_ = ws.CloseNow()
+					sessCancel()
+					return
+				}
+			}
+		}
+	}()
 
 	hello := map[string]any{
 		"type":             "hello",
@@ -231,7 +281,7 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error 
 			"label":    "hub-" + spec.ID,
 		},
 	}
-	if err := wsjson.Write(ctx, ws, hello); err != nil {
+	if err := wsjson.Write(sessCtx, ws, hello); err != nil {
 		return err
 	}
 
@@ -239,7 +289,7 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error 
 		Type        string `json:"type"`
 		APIRevision int    `json:"api_revision"`
 	}
-	if err := wsjson.Read(ctx, ws, &welcome); err != nil {
+	if err := wsjson.Read(sessCtx, ws, &welcome); err != nil {
 		return err
 	}
 	if welcome.Type != "welcome" {
@@ -247,7 +297,7 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error 
 	}
 
 	attachReqID := h.nextReqID("attach")
-	if err := wsjson.Write(ctx, ws, map[string]any{
+	if err := wsjson.Write(sessCtx, ws, map[string]any{
 		"type":    "request",
 		"id":      attachReqID,
 		"method":  "session.attach_all",
@@ -258,7 +308,7 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error 
 
 	for {
 		var raw map[string]json.RawMessage
-		if err := wsjson.Read(ctx, ws, &raw); err != nil {
+		if err := wsjson.Read(sessCtx, ws, &raw); err != nil {
 			return err
 		}
 		var msgType string
