@@ -166,7 +166,7 @@ func (m *Manager) dialSSHNative(ctx context.Context, host config.HostSpec, u *ur
 	if err != nil {
 		return nil, err
 	}
-	sess, err := client.NewSession()
+	sess, err := m.openSession(ctx, host.ID, client)
 	if err != nil {
 		// Stale pooled connection -> reset once and reconnect
 		m.dropSSHClient(host.ID, client)
@@ -174,8 +174,9 @@ func (m *Manager) dialSSHNative(ctx context.Context, host config.HostSpec, u *ur
 		if err != nil {
 			return nil, err
 		}
-		sess, err = client.NewSession()
+		sess, err = m.openSession(ctx, host.ID, client)
 		if err != nil {
+			m.dropSSHClient(host.ID, client)
 			return nil, err
 		}
 	}
@@ -268,6 +269,40 @@ func (m *Manager) getOrConnectSSH(ctx context.Context, hostID, addr, username st
 	m.sshClients[hostID] = client
 	m.mu.Unlock()
 	return client, nil
+}
+
+func (m *Manager) openSession(ctx context.Context, hostID string, client *ssh.Client) (*ssh.Session, error) {
+	type res struct {
+		sess *ssh.Session
+		err  error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		s, err := client.NewSession()
+		ch <- res{sess: s, err: err}
+	}()
+
+	timer := time.NewTimer(m.opts.SessionTimeout)
+	defer timer.Stop()
+
+	select {
+	case r := <-ch:
+		return r.sess, r.err
+	case <-timer.C:
+		m.dropSSHClient(hostID, client)
+		r := <-ch
+		if r.sess != nil {
+			_ = r.sess.Close()
+		}
+		return nil, fmt.Errorf("ssh session open timeout after %s", m.opts.SessionTimeout)
+	case <-ctx.Done():
+		m.dropSSHClient(hostID, client)
+		r := <-ch
+		if r.sess != nil {
+			_ = r.sess.Close()
+		}
+		return nil, ctx.Err()
+	}
 }
 
 func (m *Manager) dropSSHClient(hostID string, client *ssh.Client) {

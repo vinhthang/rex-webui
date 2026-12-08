@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -342,5 +343,132 @@ func TestSSHHandshakeTimesOutOnSilentServer(t *testing.T) {
 		}
 	case <-time.After(1500 * time.Millisecond):
 		t.Fatal("Dial hung past 1.5s on silent SSH server")
+	}
+}
+
+func TestSSHNewSessionTimesOutAndEvictsPooledClient(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"), goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"))
+
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPub, err := ssh.NewPublicKey(clientPriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBlock, err := ssh.MarshalPrivateKey(clientPriv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "id_ed25519")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	khPath := filepath.Join(dir, "known_hosts")
+	line := fmt.Sprintf("%s %s", ln.Addr().String(), string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())))
+	if err := os.WriteFile(khPath, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if string(key.Marshal()) == string(clientPub.Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, fmt.Errorf("unauthorized")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	var connCount atomic.Int32
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		_ = ln.Close()
+		wg.Wait()
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connCount.Add(1)
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				sconn, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sconn.Close()
+				go ssh.DiscardRequests(reqs)
+				// Drain channel requests without replying so NewSession() hangs on channel-open
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case _, ok := <-chans:
+						if !ok {
+							return
+						}
+					}
+				}
+			}(c)
+		}
+	}()
+
+	mgr, err := rexconn.NewManagerWithOptions(config.AuthSSHConfig{
+		PrivateKeyPath: keyPath,
+		KnownHostsPath: khPath,
+	}, rexconn.Options{
+		HandshakeTimeout: 500 * time.Millisecond,
+		SessionTimeout:   150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, dialErr := mgr.Dial(context.Background(), config.HostSpec{
+			ID:       "stalled-sess",
+			Endpoint: "ssh://opc@" + ln.Addr().String(),
+			RexBin:   "/usr/bin/rex",
+		})
+		errCh <- dialErr
+	}()
+
+	select {
+	case dialErr := <-errCh:
+		if dialErr == nil {
+			t.Fatal("expected NewSession timeout error, got nil")
+		}
+		if got := connCount.Load(); got != 2 {
+			t.Fatalf("expected pooled client eviction + 1 reconnect (2 conns), got %d", got)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("Dial hung past 1.5s when SSH NewSession stalled")
 	}
 }
