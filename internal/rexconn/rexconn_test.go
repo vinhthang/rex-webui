@@ -200,7 +200,7 @@ func TestSSHDialerKnownHostsAndConcurrentStreams(t *testing.T) {
 
 	badHost := config.HostSpec{
 		ID:       "bad",
-		Endpoint: "ssh://opc@" + addr,
+		Endpoint: "ssh://dev@" + addr,
 		RexBin:   "/usr/bin/rex",
 	}
 	if _, err := badMgr.Dial(context.Background(), badHost); err == nil {
@@ -217,8 +217,8 @@ func TestSSHDialerKnownHostsAndConcurrentStreams(t *testing.T) {
 	defer mgr.Close()
 
 	host := config.HostSpec{
-		ID:       "arm10",
-		Endpoint: "ssh://opc@" + addr,
+		ID:       "host-arm",
+		Endpoint: "ssh://dev@" + addr,
 		RexBin:   "/usr/bin/rex",
 	}
 
@@ -328,7 +328,7 @@ func TestSSHHandshakeTimesOutOnSilentServer(t *testing.T) {
 	go func() {
 		_, dialErr := mgr.Dial(context.Background(), config.HostSpec{
 			ID:       "silent",
-			Endpoint: "ssh://opc@" + ln.Addr().String(),
+			Endpoint: "ssh://dev@" + ln.Addr().String(),
 			RexBin:   "/usr/bin/rex",
 		})
 		errCh <- dialErr
@@ -452,7 +452,7 @@ func TestSSHNewSessionTimesOutAndEvictsPooledClient(t *testing.T) {
 	go func() {
 		_, dialErr := mgr.Dial(context.Background(), config.HostSpec{
 			ID:       "stalled-sess",
-			Endpoint: "ssh://opc@" + ln.Addr().String(),
+			Endpoint: "ssh://dev@" + ln.Addr().String(),
 			RexBin:   "/usr/bin/rex",
 		})
 		errCh <- dialErr
@@ -605,7 +605,7 @@ func TestSSHKeepaliveDropsUnresponsivePooledClient(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	host := config.HostSpec{ID: "ka-host", Endpoint: "ssh://opc@" + ln.Addr().String(), RexBin: "/usr/bin/rex"}
+	host := config.HostSpec{ID: "ka-host", Endpoint: "ssh://dev@" + ln.Addr().String(), RexBin: "/usr/bin/rex"}
 	c1, err := mgr.Dial(context.Background(), host)
 	if err != nil {
 		t.Fatalf("initial Dial: %v", err)
@@ -647,7 +647,7 @@ func TestSSHExecPassesDoubleDashAndIncludesStderrOnFailure(t *testing.T) {
 	}
 	defer mgr1.Close()
 
-	c1, err := mgr1.Dial(context.Background(), config.HostSpec{ID: "arm10", Endpoint: "ssh-exec://arm10"})
+	c1, err := mgr1.Dial(context.Background(), config.HostSpec{ID: "host-arm", Endpoint: "ssh-exec://host-arm"})
 	if err != nil {
 		t.Fatalf("dial argvScript: %v", err)
 	}
@@ -656,7 +656,7 @@ func TestSSHExecPassesDoubleDashAndIncludesStderrOnFailure(t *testing.T) {
 	if readErr != nil {
 		t.Fatalf("read argvScript: %v", readErr)
 	}
-	if !strings.Contains(string(out), "-T -- arm10 ") {
+	if !strings.Contains(string(out), "-T -- host-arm ") {
 		t.Fatalf("expected '--' before alias in ssh argv, got %q", string(out))
 	}
 
@@ -670,7 +670,7 @@ func TestSSHExecPassesDoubleDashAndIncludesStderrOnFailure(t *testing.T) {
 	}
 	defer mgr2.Close()
 
-	c2, err := mgr2.Dial(context.Background(), config.HostSpec{ID: "arm10", Endpoint: "ssh-exec://arm10"})
+	c2, err := mgr2.Dial(context.Background(), config.HostSpec{ID: "host-arm", Endpoint: "ssh-exec://host-arm"})
 	if err != nil {
 		t.Fatalf("dial errScript: %v", err)
 	}
@@ -719,7 +719,7 @@ func TestNativeSSHQuotesRexBinAndRequiresUsername(t *testing.T) {
 
 	c, err := mgr.Dial(context.Background(), config.HostSpec{
 		ID:       "spaced",
-		Endpoint: "ssh://opc@" + addr,
+		Endpoint: "ssh://dev@" + addr,
 		RexBin:   "/opt/rex bin/rex",
 	})
 	if err != nil {
@@ -775,7 +775,7 @@ func TestManagerValidateHostsRejectsMissingSSHBinaryForSSHExec(t *testing.T) {
 
 	// Valid ssh:// (with explicit user + credentials) and unix:// hosts do not require local ssh binary
 	if err := mgrWithCreds.ValidateHosts([]config.HostSpec{
-		{ID: "native", Endpoint: "ssh://opc@127.0.0.1:22"},
+		{ID: "native", Endpoint: "ssh://dev@127.0.0.1:22"},
 		{ID: "local", Endpoint: "unix:///tmp/rex.sock"},
 	}); err != nil {
 		t.Fatalf("unexpected error for non-ssh-exec hosts: %v", err)
@@ -802,8 +802,8 @@ func TestManagerValidateHostsRejectsMissingSSHBinaryForSSHExec(t *testing.T) {
 	}
 	defer noCredsWithSSH.Close()
 	if err := noCredsWithSSH.ValidateHosts([]config.HostSpec{
-		{ID: "exec-ok", Endpoint: "ssh-exec://arm10"},
-		{ID: "native-missing-creds", Endpoint: "ssh://opc@127.0.0.1:22"},
+		{ID: "exec-ok", Endpoint: "ssh-exec://host-arm"},
+		{ID: "native-missing-creds", Endpoint: "ssh://dev@127.0.0.1:22"},
 	}); err == nil || !strings.Contains(err.Error(), "SSH_PRIVATE_KEY") {
 		t.Fatalf("expected ssh:// missing credentials error after ssh-exec:// host, got %v", err)
 	}
@@ -818,14 +818,14 @@ func TestManagerValidateHostsRejectsMissingSSHBinaryForSSHExec(t *testing.T) {
 	}
 	defer noKHMgr.Close()
 	if err := noKHMgr.ValidateHosts([]config.HostSpec{
-		{ID: "native-no-kh", Endpoint: "ssh://opc@127.0.0.1:22"},
+		{ID: "native-no-kh", Endpoint: "ssh://dev@127.0.0.1:22"},
 	}); err == nil || !strings.Contains(err.Error(), "SSH_KNOWN_HOSTS") {
 		t.Fatalf("expected ssh:// missing known_hosts error, got %v", err)
 	}
 
 	// ssh-exec:// host MUST fail fast if ssh binary is missing
 	if err := mgrWithCreds.ValidateHosts([]config.HostSpec{
-		{ID: "exec1", Endpoint: "ssh-exec://arm10"},
+		{ID: "exec1", Endpoint: "ssh-exec://host-arm"},
 	}); err == nil || !strings.Contains(err.Error(), "ssh-exec") {
 		t.Fatalf("expected ssh-exec missing ssh binary error, got %v", err)
 	}
@@ -929,7 +929,7 @@ func TestNativeSSHCloseDoesNotStallWhenRemoteDelaysExitStatus(t *testing.T) {
 
 	dialConn, err := mgr.Dial(context.Background(), config.HostSpec{
 		ID:       "stall-close",
-		Endpoint: "ssh://opc@" + ln.Addr().String(),
+		Endpoint: "ssh://dev@" + ln.Addr().String(),
 	})
 	if err != nil {
 		t.Fatalf("dial failed: %v", err)
@@ -971,7 +971,7 @@ func TestManagerConfigInputsUnixDialAndDefaults(t *testing.T) {
 	if _, err := noCredsMgr.Dial(context.Background(), config.HostSpec{ID: "u", Endpoint: "ftp://host"}); err == nil {
 		t.Fatal("expected unsupported scheme error")
 	}
-	if _, err := noCredsMgr.Dial(context.Background(), config.HostSpec{ID: "s", Endpoint: "ssh://opc@127.0.0.1:22"}); err == nil {
+	if _, err := noCredsMgr.Dial(context.Background(), config.HostSpec{ID: "s", Endpoint: "ssh://dev@127.0.0.1:22"}); err == nil {
 		t.Fatal("expected missing signer error")
 	}
 
@@ -1028,7 +1028,7 @@ func TestManagerConfigInputsUnixDialAndDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pemOnlyMgr.Close()
-	if _, err := pemOnlyMgr.Dial(context.Background(), config.HostSpec{ID: "s", Endpoint: "ssh://opc@" + addr}); err == nil {
+	if _, err := pemOnlyMgr.Dial(context.Background(), config.HostSpec{ID: "s", Endpoint: "ssh://dev@" + addr}); err == nil {
 		t.Fatal("expected missing known_hosts error")
 	}
 
@@ -1047,7 +1047,7 @@ func TestManagerConfigInputsUnixDialAndDefaults(t *testing.T) {
 	// Empty RexBin defaults to /usr/bin/rex (which mock server checks)
 	conn, err := mgr.Dial(context.Background(), config.HostSpec{
 		ID:       "pem-host",
-		Endpoint: "ssh://opc@" + addr,
+		Endpoint: "ssh://dev@" + addr,
 	})
 	if err != nil {
 		t.Fatalf("PEM/KnownHostsData dial failed: %v", err)
@@ -1079,8 +1079,8 @@ func TestManagerConfigInputsUnixDialAndDefaults(t *testing.T) {
 		endpoint string
 		want     string
 	}{
-		{"ssh-exec://arm10", "-T -- arm10 "},
-		{"ssh-exec://opc@arm10", "-T -- opc@arm10 "},
+		{"ssh-exec://host-arm", "-T -- host-arm "},
+		{"ssh-exec://dev@host-arm", "-T -- dev@host-arm "},
 	} {
 		c, err := noCredsMgr.Dial(context.Background(), config.HostSpec{ID: "se", Endpoint: tc.endpoint})
 		if err != nil {
@@ -1091,5 +1091,207 @@ func TestManagerConfigInputsUnixDialAndDefaults(t *testing.T) {
 		if !strings.Contains(string(out), tc.want) {
 			t.Fatalf("endpoint %s output %q missing %q", tc.endpoint, string(out), tc.want)
 		}
+	}
+}
+
+func TestFormatRemoteDialCommandAndWindowsSSHExec(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"), goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"))
+
+	for _, tc := range []struct {
+		name string
+		spec config.HostSpec
+		want string
+	}{
+		{
+			name: "posix linux default",
+			spec: config.HostSpec{OS: "linux", RexBin: "/usr/bin/rex"},
+			want: "'/usr/bin/rex' __internal dial-stdio",
+		},
+		{
+			name: "macos homebrew",
+			spec: config.HostSpec{OS: "darwin", RexBin: "/opt/homebrew/bin/rex"},
+			want: "'/opt/homebrew/bin/rex' __internal dial-stdio",
+		},
+		{
+			name: "windows bare exe",
+			spec: config.HostSpec{OS: "windows", RexBin: "rex.exe"},
+			want: "rex.exe __internal dial-stdio",
+		},
+		{
+			name: "windows spaceless path",
+			spec: config.HostSpec{OS: "windows", RexBin: `C:\Tools\rex.exe`},
+			want: `C:\Tools\rex.exe __internal dial-stdio`,
+		},
+		{
+			name: "windows cmd spaces",
+			spec: config.HostSpec{OS: "windows", RexBin: `C:\Program Files\Rex\rex.exe`},
+			want: `"C:\Program Files\Rex\rex.exe" __internal dial-stdio`,
+		},
+		{
+			name: "windows powershell single quote",
+			spec: config.HostSpec{OS: "windows", Shell: "powershell", RexBin: `C:\Program Files\Rex's App\rex.exe`},
+			want: `& 'C:\Program Files\Rex''s App\rex.exe' __internal dial-stdio`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := rexconn.FormatRemoteDialCommand(tc.spec)
+			if got != tc.want {
+				t.Fatalf("FormatRemoteDialCommand(%+v) = %q, want %q", tc.spec, got, tc.want)
+			}
+		})
+	}
+
+	var recordedMu sync.Mutex
+	var recordedCmds []string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "win-ok")
+	})
+
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPub, err := ssh.NewPublicKey(clientPriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBlock, err := ssh.MarshalPrivateKey(clientPriv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if string(key.Marshal()) == string(clientPub.Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, fmt.Errorf("unauthorized")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+	backend := httptest.NewServer(handler)
+	defer backend.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "id_ed25519")
+	_ = os.WriteFile(keyPath, pem.EncodeToMemory(pemBlock), 0o600)
+	khPath := filepath.Join(dir, "known_hosts")
+	_ = os.WriteFile(khPath, []byte(fmt.Sprintf("%s %s", ln.Addr().String(), string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())))), 0o644)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				_, chans, reqs, hErr := ssh.NewServerConn(conn, srvCfg)
+				if hErr != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					ch, chReqs, _ := nc.Accept()
+					wg.Add(1)
+					go func(channel ssh.Channel, in <-chan *ssh.Request) {
+						defer wg.Done()
+						defer channel.Close()
+						for req := range in {
+							if req.Type == "exec" {
+								var p struct{ Cmd string }
+								_ = ssh.Unmarshal(req.Payload, &p)
+								recordedMu.Lock()
+								recordedCmds = append(recordedCmds, p.Cmd)
+								recordedMu.Unlock()
+								_ = req.Reply(true, nil)
+								up, _ := net.Dial("tcp", backend.Listener.Addr().String())
+								go func() { _, _ = io.Copy(up, channel) }()
+								go func() { <-ctx.Done(); _ = up.Close(); _ = channel.Close() }()
+								_, _ = io.Copy(channel, up)
+								_ = up.Close()
+								_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+								return
+							}
+						}
+					}(ch, chReqs)
+				}
+			}(c)
+		}
+	}()
+	defer func() {
+		cancel()
+		_ = ln.Close()
+		wg.Wait()
+	}()
+
+	mgr, err := rexconn.NewManager(config.AuthSSHConfig{PrivateKeyPath: keyPath, KnownHostsPath: khPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	for _, spec := range []config.HostSpec{
+		{ID: "win-host", Endpoint: "ssh://dev@" + ln.Addr().String(), OS: "windows", RexBin: "rex.exe"},
+		{ID: "mac-host", Endpoint: "ssh://dev@" + ln.Addr().String(), OS: "darwin", RexBin: "/opt/homebrew/bin/rex"},
+	} {
+		c, dErr := mgr.Dial(context.Background(), spec)
+		if dErr != nil {
+			t.Fatalf("Dial(%s): %v", spec.ID, dErr)
+		}
+		_, _ = fmt.Fprint(c, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+		resp, rErr := http.ReadResponse(bufio.NewReader(c), nil)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		_ = resp.Body.Close()
+		_ = c.Close()
+	}
+
+	recordedMu.Lock()
+	defer recordedMu.Unlock()
+	if len(recordedCmds) != 2 ||
+		recordedCmds[0] != "rex.exe __internal dial-stdio" ||
+		recordedCmds[1] != "'/opt/homebrew/bin/rex' __internal dial-stdio" {
+		t.Fatalf("unexpected SSH exec commands: %#v", recordedCmds)
+	}
+
+	fakeBin := t.TempDir()
+	fakeSSH := filepath.Join(fakeBin, "ssh")
+	_ = os.WriteFile(fakeSSH, []byte("#!/bin/sh\necho \"CMD:$*\"\n"), 0o755)
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	noCredsMgr, err := rexconn.NewManager(config.AuthSSHConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noCredsMgr.Close()
+	seConn, err := noCredsMgr.Dial(context.Background(), config.HostSpec{
+		ID: "win-se", Endpoint: "ssh-exec://dev@win-host", OS: "windows", RexBin: "rex.exe",
+	})
+	if err != nil {
+		t.Fatalf("ssh-exec windows: %v", err)
+	}
+	seOut, _ := io.ReadAll(seConn)
+	_ = seConn.Close()
+	if strings.Contains(string(seOut), "export PATH") || !strings.Contains(string(seOut), "rex.exe __internal dial-stdio") {
+		t.Fatalf("unexpected Windows ssh-exec cmd: %q", string(seOut))
 	}
 }

@@ -27,6 +27,7 @@ type HostState struct {
 	ID           string           `json:"id"`
 	Label        string           `json:"label"`
 	Arch         string           `json:"arch,omitempty"`
+	OS           string           `json:"os,omitempty"`
 	Status       string           `json:"status"` // online | degraded | connecting
 	APIRevision  int              `json:"api_revision,omitempty"`
 	LastError    string           `json:"last_error,omitempty"`
@@ -88,6 +89,7 @@ func NewWithOptions(specs []config.HostSpec, dial DialFunc, opts Options) *Hub {
 			ID:     s.ID,
 			Label:  s.Label,
 			Arch:   s.Arch,
+			OS:     s.OS,
 			Status: "connecting",
 		}
 	}

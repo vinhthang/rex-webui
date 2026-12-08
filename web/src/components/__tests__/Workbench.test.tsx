@@ -23,7 +23,7 @@ function makeMockControl(): RexControlClient {
     sendPaste: vi.fn().mockResolvedValue({}),
     dataConnect: vi.fn().mockReturnValue(new Promise(() => {})),
     terminalFormatVt: vi.fn().mockResolvedValue(''),
-    terminalProcess: vi.fn().mockResolvedValue({ foreground: { pid: 100, name: 'bash' }, home: '/home/opc' }),
+    terminalProcess: vi.fn().mockResolvedValue({ foreground: { pid: 100, name: 'bash' }, home: '/home/dev' }),
     terminalPorts: vi.fn().mockResolvedValue({ status: 'ok', ports: [] }),
     programResumeRecords: vi.fn().mockResolvedValue({ records: [] }),
     uploadBegin: vi.fn().mockResolvedValue({ ticket: 't', expires_in_ms: 1000 }),
@@ -52,9 +52,9 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
         open={true}
         items={[
           {
-            key: 'arm10|block:1',
-            host_id: 'arm10',
-            host_label: 'arm10',
+            key: 'host-arm|block:1',
+            host_id: 'host-arm',
+            host_label: 'host-arm',
             session_id: 'session:1',
             block_id: 'block:1',
             state: 'done',
@@ -69,12 +69,12 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
 
     expect(screen.getByText(/live code passed/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /jump/i }));
-    expect(onJump).toHaveBeenCalledWith('arm10', 'session:1', 'block:1');
+    expect(onJump).toHaveBeenCalledWith('host-arm', 'session:1', 'block:1');
   });
 
   it('keeps DiagnosticsDrawer hidden when closed and displays telemetry when open', () => {
     const baseProps = {
-      hostId: 'arm10',
+      hostId: 'host-arm',
       sessionId: 'session:1',
       clientId: 'client:1',
       lastSeq: 42,
@@ -98,7 +98,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
     const ctrl = makeMockControl();
     const { rerender } = render(
       <TerminalPane
-        hostId="arm10"
+        hostId="host-arm"
         sessionId="session:1"
         blockId="block:1"
         label="shell"
@@ -108,8 +108,8 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
         wasm={noopWasm}
         metadata={{
           foregroundName: 'bash',
-          cwd: '/home/opc/github/rex-webui',
-          home: '/home/opc',
+          cwd: '/home/dev/github/rex-webui',
+          home: '/home/dev',
           ports: [{ port: 8767, protocol: 'tcp' }],
           resumeRecords: [{ program: 'agy', chosen: true, trusted: true, command: ['agy', '--conversation=abc'] }],
         }}
@@ -131,7 +131,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
 
     rerender(
       <TerminalPane
-        hostId="arm10"
+        hostId="host-arm"
         sessionId="session:1"
         blockId="block:1"
         label="shell"
@@ -139,7 +139,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
         ownershipMode="observer"
         control={ctrl}
         wasm={noopWasm}
-        metadata={{ foregroundName: 'bash', cwd: '/home/opc', home: '/home/opc', ports: [], resumeRecords: [] }}
+        metadata={{ foregroundName: 'bash', cwd: '/home/dev', home: '/home/dev', ports: [], resumeRecords: [] }}
         canStash={false}
         onFocus={vi.fn()}
         onResizeFit={vi.fn()}
@@ -175,7 +175,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
     };
     const { rerender } = render(
       <SplitStage
-        hostId="arm10"
+        hostId="host-arm"
         sessionId="session:1"
         windowView={singleWin}
         ownershipMode="owner"
@@ -194,7 +194,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
 
     rerender(
       <SplitStage
-        hostId="arm10"
+        hostId="host-arm"
         sessionId="session:1"
         windowView={{
           ...singleWin,
@@ -224,30 +224,30 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       <MobileHomeScreen
         hosts={[
           {
-            id: 'arm10',
-            label: 'arm10',
+            id: 'host-arm',
+            label: 'host-arm',
             arch: 'arm64',
             status: 'online',
             session_count: 1,
             sessions: [{ session_id: 'session:study', label: 'study' }],
           },
           {
-            id: 'gce10',
-            label: 'gce10',
+            id: 'host-x64',
+            label: 'host-x64',
             arch: 'amd64',
             status: 'online',
             session_count: 1,
             sessions: [{ session_id: 'session:icy', label: 'icy-terrace' }],
           },
         ]}
-        selectedHostId="arm10"
+        selectedHostId="host-arm"
         activeSessionId="session:study"
         liveSessions={[{ session_id: 'session:study', label: 'study' }]}
         attention={[
           {
-            key: 'arm10|b1',
-            host_id: 'arm10',
-            host_label: 'arm10',
+            key: 'host-arm|b1',
+            host_id: 'host-arm',
+            host_label: 'host-arm',
             session_id: 'session:study',
             block_id: 'block:1',
             state: 'done',
@@ -265,17 +265,17 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
     );
 
     expect(screen.getByTestId('mobile-home-screen')).toBeInTheDocument();
-    expect(screen.getByTestId('mobile-host-arm10')).toBeInTheDocument();
+    expect(screen.getByTestId('mobile-host-host-arm')).toBeInTheDocument();
     expect(screen.getByText('icy-terrace')).toBeInTheDocument();
     expect(screen.getByText(/finished build/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /study/i }));
-    expect(onOpenSession).toHaveBeenCalledWith('arm10', 'session:study');
+    expect(onOpenSession).toHaveBeenCalledWith('host-arm', 'session:study');
 
-    const input = screen.getByLabelText(/New session on arm10/i);
+    const input = screen.getByLabelText(/New session on host-arm/i);
     fireEvent.change(input, { target: { value: 'dev' } });
-    fireEvent.click(screen.getByRole('button', { name: /Create on arm10/i }));
-    expect(onCreateSession).toHaveBeenCalledWith('arm10', 'dev');
+    fireEvent.click(screen.getByRole('button', { name: /Create on host-arm/i }));
+    expect(onCreateSession).toHaveBeenCalledWith('host-arm', 'dev');
   });
 
   it('supports hybrid Prompt composer, multi-line newlines with bracketed paste, voice dictation, and Raw toggle in MobileKeybar', async () => {
@@ -364,7 +364,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
     const ctrl = makeMockControl();
     const { container } = render(
       <TerminalPane
-        hostId="arm10"
+        hostId="host-arm"
         sessionId="session:1"
         blockId="block:m1"
         label="shell"
@@ -374,8 +374,8 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
         wasm={noopWasm}
         metadata={{
           foregroundName: 'bash',
-          cwd: '/home/opc',
-          home: '/home/opc',
+          cwd: '/home/dev',
+          home: '/home/dev',
           ports: [],
           resumeRecords: [],
         }}
@@ -394,7 +394,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
     const ctrl = makeMockControl();
     const { container } = render(
       <TerminalPane
-        hostId="arm10"
+        hostId="host-arm"
         sessionId="session:1"
         blockId="block:1"
         label="shell"
@@ -508,7 +508,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
           ok: true,
           json: async () => ({
             hosts: [
-              { id: 'arm10', label: 'arm10', arch: 'arm64', status: 'online', session_count: 1, sessions: [{ session_id: 'session:study', label: 'study' }] },
+              { id: 'host-arm', label: 'host-arm', arch: 'arm64', status: 'online', session_count: 1, sessions: [{ session_id: 'session:study', label: 'study' }] },
             ],
             attention: [],
           }),
@@ -641,8 +641,8 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
           ok: true,
           json: async () => ({
             hosts: [
-              { id: 'arm10', label: 'arm10', arch: 'arm64', status: 'online', session_count: 1, sessions: [{ session_id: 'session:study', label: 'study' }] },
-              { id: 'gce10', label: 'gce10', arch: 'amd64', status: 'online', session_count: 1, sessions: [{ session_id: 'session:icy', label: 'icy-terrace' }] },
+              { id: 'host-arm', label: 'host-arm', arch: 'arm64', status: 'online', session_count: 1, sessions: [{ session_id: 'session:study', label: 'study' }] },
+              { id: 'host-x64', label: 'host-x64', arch: 'amd64', status: 'online', session_count: 1, sessions: [{ session_id: 'session:icy', label: 'icy-terrace' }] },
             ],
             attention: [],
           }),
@@ -739,11 +739,11 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
     try {
       const { container } = render(<App />);
 
-      await vi.waitFor(() => expect(screen.getByTestId('mobile-host-arm10')).toBeInTheDocument());
+      await vi.waitFor(() => expect(screen.getByTestId('mobile-host-host-arm')).toBeInTheDocument());
       expect(screen.getByTestId('mobile-home-screen')).toBeInTheDocument();
-      expect(screen.getByTestId('mobile-host-gce10')).toBeInTheDocument();
+      expect(screen.getByTestId('mobile-host-host-x64')).toBeInTheDocument();
 
-      fireEvent.click(screen.getByTestId('mobile-session-arm10-study'));
+      fireEvent.click(screen.getByTestId('mobile-session-host-arm-study'));
       await vi.waitFor(() => {
         expect(screen.getByTestId('mobile-terminal-header')).toBeInTheDocument();
         expect(screen.getByTestId('mobile-composer-input')).toBeInTheDocument();
@@ -808,7 +808,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       const fnEarly = vi.fn();
       const { unmount: unmountEarly } = render(
         <TerminalPane
-          hostId="arm10"
+          hostId="host-arm"
           sessionId="session:1"
           blockId="block:raf"
           focused={true}
@@ -829,7 +829,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       const fn2 = vi.fn();
       const { rerender, unmount } = render(
         <TerminalPane
-          hostId="arm10"
+          hostId="host-arm"
           sessionId="session:1"
           blockId="block:ro"
           focused={true}
@@ -845,7 +845,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
 
       rerender(
         <TerminalPane
-          hostId="arm10"
+          hostId="host-arm"
           sessionId="session:1"
           blockId="block:ro"
           focused={true}
@@ -909,7 +909,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
 
       const { unmount } = render(
         <SplitStage
-          hostId="arm10"
+          hostId="host-arm"
           sessionId="session:1"
           windowView={splitWin}
           ownershipMode="owner"
@@ -980,7 +980,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
 
     const { rerender, unmount } = render(
       <SplitStage
-        hostId="arm10"
+        hostId="host-arm"
         sessionId="session:1"
         windowView={baseWin}
         ownershipMode="owner"
@@ -996,7 +996,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
 
     rerender(
       <SplitStage
-        hostId="arm10"
+        hostId="host-arm"
         sessionId="session:1"
         windowView={{ ...baseWin, zoomed_block_id: 'block:1' }}
         ownershipMode="owner"
@@ -1014,7 +1014,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
 
     rerender(
       <SplitStage
-        hostId="arm10"
+        hostId="host-arm"
         sessionId="session:1"
         windowView={baseWin}
         ownershipMode="owner"
@@ -1041,7 +1041,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       if (url.endsWith('/api/hosts')) {
         return new Response(
           JSON.stringify({
-            hosts: [{ id: 'arm10', label: 'arm10', status: 'online', session_count: 1, sessions: [{ session_id: 'session:1', label: 'main' }] }],
+            hosts: [{ id: 'host-arm', label: 'host-arm', status: 'online', session_count: 1, sessions: [{ session_id: 'session:1', label: 'main' }] }],
             attention: [],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -1238,19 +1238,19 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
         return new Response(
           JSON.stringify({
             hosts: [
-              { id: 'arm10', label: 'arm10', status: 'online', session_count: 1, sessions: [{ session_id: 's:arm', label: 'arm-main' }] },
-              { id: 'gce10', label: 'gce10', status: 'online', session_count: 1, sessions: [{ session_id: 's:gce', label: 'gce-main' }] },
+              { id: 'host-arm', label: 'host-arm', status: 'online', session_count: 1, sessions: [{ session_id: 's:arm', label: 'arm-main' }] },
+              { id: 'host-x64', label: 'host-x64', status: 'online', session_count: 1, sessions: [{ session_id: 's:gce', label: 'gce-main' }] },
             ],
             attention: [
               {
-                key: 'arm10|b:arm|r1',
-                host_id: 'arm10',
-                host_label: 'arm10',
+                key: 'host-arm|b:arm|r1',
+                host_id: 'host-arm',
+                host_label: 'host-arm',
                 session_id: 's:arm',
                 block_id: 'b:arm',
                 state: 'done',
                 app: 'pytest',
-                msg: 'arm10 tests done',
+                msg: 'host-arm tests done',
               },
             ],
           }),
@@ -1303,7 +1303,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       send(raw: string) {
         const msg = JSON.parse(raw);
         rpcCalls.push({ url: this.url, method: msg.method, payload: msg.payload });
-        const isGce = this.url.includes('/gce10/');
+        const isGce = this.url.includes('/host-x64/');
         if (msg.method === 'session.bootstrap') {
           const sid = isGce ? 's:gce' : 's:arm';
           const bid = isGce ? 'b:gce' : 'b:arm';
@@ -1374,7 +1374,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
     try {
       const { unmount } = render(<App />);
       await vi.waitFor(() => expect(screen.getByTestId('terminal-pane-b:arm')).toBeInTheDocument());
-      expect(screen.getByTestId('active-host-badge')).toHaveTextContent('arm10');
+      expect(screen.getByTestId('active-host-badge')).toHaveTextContent('host-arm');
 
       // 1. Toggle View-Only ownership
       const ownerBtn = screen.getByTestId('ownership-toggle');
@@ -1384,10 +1384,10 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       fireEvent.click(ownerBtn);
       expect(ownerBtn).toHaveTextContent('Owner');
 
-      // 2. Switch to gce10 host
-      fireEvent.click(screen.getByTestId('host-item-gce10'));
+      // 2. Switch to host-x64 host
+      fireEvent.click(screen.getByTestId('host-item-host-x64'));
       await vi.waitFor(() => expect(screen.getByTestId('terminal-pane-b:gce')).toBeInTheDocument());
-      expect(screen.getByTestId('active-host-badge')).toHaveTextContent('gce10');
+      expect(screen.getByTestId('active-host-badge')).toHaveTextContent('host-x64');
 
       // 3. Inline rename window tab
       fireEvent.doubleClick(screen.getByRole('button', { name: 'gce-win' }));
@@ -1396,19 +1396,19 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       fireEvent.keyDown(renameInput, { key: 'Enter' });
       await vi.waitFor(() => expect(screen.getByRole('button', { name: 'ops-tab' })).toBeInTheDocument());
 
-      // 4. Create new session on gce10
+      // 4. Create new session on host-x64
       fireEvent.click(screen.getByTestId('new-session-btn'));
       const sessInput = screen.getByLabelText('New session label');
       fireEvent.change(sessInput, { target: { value: 'deploy' } });
       fireEvent.submit(sessInput.closest('form')!);
       await vi.waitFor(() => expect(screen.getByTestId('terminal-pane-b:created')).toBeInTheDocument());
 
-      // 5. Cross-host jump from Inbox back to arm10
+      // 5. Cross-host jump from Inbox back to host-arm
       fireEvent.click(screen.getByTestId('inbox-toggle'));
-      expect(screen.getByText(/arm10 tests done/i)).toBeInTheDocument();
+      expect(screen.getByText(/host-arm tests done/i)).toBeInTheDocument();
       fireEvent.click(screen.getByRole('button', { name: /jump/i }));
       await vi.waitFor(() => expect(screen.getByTestId('terminal-pane-b:arm')).toBeInTheDocument());
-      expect(rpcCalls.some((c) => c.url.includes('/arm10/') && c.method === 'session.focus_block' && c.payload?.block_id === 'b:arm')).toBe(true);
+      expect(rpcCalls.some((c) => c.url.includes('/host-arm/') && c.method === 'session.focus_block' && c.payload?.block_id === 'b:arm')).toBe(true);
       unmount();
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origWidth });
@@ -1427,7 +1427,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       if (String(input).endsWith('/api/hosts')) {
         return new Response(
           JSON.stringify({
-            hosts: [{ id: 'arm10', label: 'arm10', status: 'online', session_count: 1, sessions: [{ session_id: 's:retry', label: 'main' }] }],
+            hosts: [{ id: 'host-arm', label: 'host-arm', status: 'online', session_count: 1, sessions: [{ session_id: 's:retry', label: 'main' }] }],
             attention: [],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -1516,7 +1516,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
     try {
       const { unmount } = render(<App />);
       await vi.waitFor(() => expect(screen.getByTestId('terminal-pane-b:retry')).toBeInTheDocument(), { timeout: 2500 });
-      expect(screen.getByTestId('active-host-badge')).toHaveTextContent('arm10 · open');
+      expect(screen.getByTestId('active-host-badge')).toHaveTextContent('host-arm · open');
       await vi.waitFor(() => expect(ownCalls.length).toBeGreaterThanOrEqual(1));
       unmount();
     } finally {
@@ -1536,7 +1536,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       if (String(input).endsWith('/api/hosts')) {
         return new Response(
           JSON.stringify({
-            hosts: [{ id: 'arm10', label: 'arm10', status: 'online', session_count: 2, sessions: [{ session_id: 's:1', label: 'main' }, { session_id: 's:stale', label: 'gone' }] }],
+            hosts: [{ id: 'host-arm', label: 'host-arm', status: 'online', session_count: 2, sessions: [{ session_id: 's:1', label: 'main' }, { session_id: 's:stale', label: 'gone' }] }],
             attention: [],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -1637,7 +1637,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       if (String(input).endsWith('/api/hosts')) {
         return new Response(
           JSON.stringify({
-            hosts: [{ id: 'arm10', label: 'arm10', status: 'online', session_count: 1, sessions: [{ session_id: 's:1', label: 'study' }] }],
+            hosts: [{ id: 'host-arm', label: 'host-arm', status: 'online', session_count: 1, sessions: [{ session_id: 's:1', label: 'study' }] }],
             attention: [],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -1743,8 +1743,8 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
 
     try {
       const { unmount } = render(<App />);
-      await vi.waitFor(() => expect(screen.getByTestId('mobile-session-arm10-study')).toBeInTheDocument());
-      fireEvent.click(screen.getByTestId('mobile-session-arm10-study'));
+      await vi.waitFor(() => expect(screen.getByTestId('mobile-session-host-arm-study')).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId('mobile-session-host-arm-study'));
       await vi.waitFor(() => expect(screen.getByTestId('mobile-reader-toggle')).toBeInTheDocument());
 
       fireEvent.click(screen.getByTestId('mobile-reader-toggle'));

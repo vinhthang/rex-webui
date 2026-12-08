@@ -144,18 +144,18 @@ func mockControlServer(t *testing.T, hostID string) *httptest.Server {
 }
 
 func TestHubAggregatesHealthyAndDegradedHostsAndOSC7501Attention(t *testing.T) {
-	srv1 := mockControlServer(t, "arm10")
+	srv1 := mockControlServer(t, "host-arm")
 	defer srv1.Close()
 
 	dialer := func(ctx context.Context, host config.HostSpec) (net.Conn, error) {
-		if host.ID == "arm10" {
+		if host.ID == "host-arm" {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", srv1.Listener.Addr().String())
 		}
 		return nil, context.DeadlineExceeded
 	}
 
 	h := hub.New([]config.HostSpec{
-		{ID: "arm10", Label: "arm10", Arch: "arm64"},
+		{ID: "host-arm", Label: "host-arm", Arch: "arm64"},
 		{ID: "offline", Label: "offline", Arch: "amd64"},
 	}, dialer)
 
@@ -167,7 +167,7 @@ func TestHubAggregatesHealthyAndDegradedHostsAndOSC7501Attention(t *testing.T) {
 	for time.Now().Before(deadline) {
 		snap := h.Snapshot()
 		if len(snap.Hosts) == 2 && snap.Hosts[0].Status == "online" && snap.Hosts[1].Status == "degraded" && len(snap.Attention) > 0 {
-			if snap.Attention[0].HostID != "arm10" || snap.Attention[0].State != "done" {
+			if snap.Attention[0].HostID != "host-arm" || snap.Attention[0].State != "done" {
 				t.Fatalf("unexpected attention item: %+v", snap.Attention[0])
 			}
 			return
@@ -274,7 +274,7 @@ func TestHubRemovesAttentionOnPluralIDsPayload(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	}
 
-	h := hub.New([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, dialer)
+	h := hub.New([]config.HostSpec{{ID: "host-arm", Label: "host-arm"}}, dialer)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	go h.Run(ctx)
@@ -334,7 +334,7 @@ func TestHubMarksHostDegradedWhenPingUnanswered(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	}
 
-	h := hub.NewWithOptions([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, dialer, hub.Options{
+	h := hub.NewWithOptions([]config.HostSpec{{ID: "host-arm", Label: "host-arm"}}, dialer, hub.Options{
 		PingInterval: 60 * time.Millisecond,
 		PingTimeout:  60 * time.Millisecond,
 	})
@@ -406,7 +406,7 @@ func TestSubscriberAlwaysReceivesLatestSnapshot(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	}
 
-	h := hub.New([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, dialer)
+	h := hub.New([]config.HostSpec{{ID: "host-arm", Label: "host-arm"}}, dialer)
 	ch, unsub := h.Subscribe()
 	defer unsub()
 
@@ -501,7 +501,7 @@ func TestHubIgnoresInvalidEventsAndDefaultsPingTimeout(t *testing.T) {
 	}
 
 	// PingTimeout=0 must default to 10s (not 0) so healthy server stays online
-	h := hub.NewWithOptions([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, dialer, hub.Options{
+	h := hub.NewWithOptions([]config.HostSpec{{ID: "host-arm", Label: "host-arm"}}, dialer, hub.Options{
 		PingInterval: 30 * time.Millisecond,
 		PingTimeout:  0,
 	})
@@ -607,12 +607,12 @@ func TestHubPrunesStaleSessionAttentionAndResetsBackoffOnReconnect(t *testing.T)
 	}))
 	defer srv.Close()
 
-	srv2 := mockControlServer(t, "gce10")
+	srv2 := mockControlServer(t, "host-x64")
 	defer srv2.Close()
 
 	var dialAttempts atomic.Int32
 	dialer := func(ctx context.Context, host config.HostSpec) (net.Conn, error) {
-		if host.ID == "gce10" {
+		if host.ID == "host-x64" {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", srv2.Listener.Addr().String())
 		}
 		// Fail first 3 dials so backoff climbs to 1.6s before session #1 goes online
@@ -623,8 +623,8 @@ func TestHubPrunesStaleSessionAttentionAndResetsBackoffOnReconnect(t *testing.T)
 	}
 
 	h := hub.New([]config.HostSpec{
-		{ID: "arm10", Label: "arm10"},
-		{ID: "gce10", Label: "gce10"},
+		{ID: "host-arm", Label: "host-arm"},
+		{ID: "host-x64", Label: "host-x64"},
 	}, dialer)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -639,8 +639,8 @@ func TestHubPrunesStaleSessionAttentionAndResetsBackoffOnReconnect(t *testing.T)
 				t.Fatalf("expected backoff reset to ~200ms after online session, reconnect took %v", delta)
 			}
 			for _, a := range snap.Attention {
-				if a.HostID == "arm10" {
-					t.Fatalf("expected stale arm10 session:old attention to be pruned on reconnect, got %+v", snap.Attention)
+				if a.HostID == "host-arm" {
+					t.Fatalf("expected stale host-arm session:old attention to be pruned on reconnect, got %+v", snap.Attention)
 				}
 			}
 			return
@@ -732,7 +732,7 @@ func TestHubPrunesAttentionOnBlockClosedAndSameSessionReconnect(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	}
 
-	h := hub.New([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, dialer)
+	h := hub.New([]config.HostSpec{{ID: "host-arm", Label: "host-arm"}}, dialer)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	go h.Run(ctx)

@@ -35,7 +35,7 @@ describe('RexControlClient', () => {
   it('completes api_revision 31 hello/welcome and calls session.new_split + session.resize_pane with exact schema', async () => {
     FakeWebSocket.instances = [];
     const client = new RexControlClient({
-      url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+      url: 'ws://127.0.0.1:8767/api/hosts/host-arm/control',
       WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
     });
 
@@ -95,7 +95,7 @@ describe('RexControlClient', () => {
   it('unwraps api_revision 31 session.bootstrap (attach_all + selected_session.view) and session.attach, and surfaces RPC errors', async () => {
     FakeWebSocket.instances = [];
     const client = new RexControlClient({
-      url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+      url: 'ws://127.0.0.1:8767/api/hosts/host-arm/control',
       WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
     });
 
@@ -159,7 +159,7 @@ describe('RexControlClient', () => {
   it('calls window/layer stash, rename, undo_close, and terminal metadata RPCs', async () => {
     FakeWebSocket.instances = [];
     const client = new RexControlClient({
-      url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+      url: 'ws://127.0.0.1:8767/api/hosts/host-arm/control',
       WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
     });
     const connectP = client.connect();
@@ -204,7 +204,7 @@ describe('RexControlClient', () => {
         call: () => client.terminalProcess('session:1', 'block:1'),
         method: 'com.superlogical.terminal.process',
         expectedPayload: { session_id: 'session:1', block_id: 'block:1', args: {} },
-        reply: { foreground: { pid: 10, name: 'bash' }, home: '/home/opc' },
+        reply: { foreground: { pid: 10, name: 'bash' }, home: '/home/dev' },
       },
       {
         call: () => client.terminalPorts('session:1', 'block:1'),
@@ -270,7 +270,7 @@ describe('RexControlClient', () => {
     FakeWebSocket.instances = [];
     const states: string[] = [];
     const client = new RexControlClient({
-      url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+      url: 'ws://127.0.0.1:8767/api/hosts/host-arm/control',
       WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
       onConnectionState: (st) => states.push(st),
     });
@@ -285,7 +285,7 @@ describe('RexControlClient', () => {
     // Case 2: close while an RPC is in-flight
     const states2: string[] = [];
     const client2 = new RexControlClient({
-      url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+      url: 'ws://127.0.0.1:8767/api/hosts/host-arm/control',
       WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
       onConnectionState: (st) => states2.push(st),
     });
@@ -312,7 +312,7 @@ describe('RexControlClient', () => {
       const clearSpy = vi.spyOn(window, 'clearInterval');
 
       const client = new RexControlClient({
-        url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+        url: 'ws://127.0.0.1:8767/api/hosts/host-arm/control',
         WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
         onConnectionState: (st) => states.push(st),
         onReconnect: () => {
@@ -371,7 +371,7 @@ describe('RexControlClient', () => {
   it('continues blob_read pagination when server assigns blob id 0', async () => {
     FakeWebSocket.instances = [];
     const client = new RexControlClient({
-      url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+      url: 'ws://127.0.0.1:8767/api/hosts/host-arm/control',
       WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
     });
     const connectP = client.connect();
@@ -408,7 +408,7 @@ describe('RexControlClient', () => {
       let reconnectCount = 0;
 
       const client = new RexControlClient({
-        url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+        url: 'ws://127.0.0.1:8767/api/hosts/host-arm/control',
         WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
         onConnectionState: (st) => states.push(st),
         onReconnect: () => {

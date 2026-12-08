@@ -58,7 +58,7 @@ func TestProxyPreservesSubprotocolsAndZeroByteBinaryHalfCloseFrames(t *testing.T
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	wsURL := "ws://" + proxySrv.Listener.Addr().String() + "/api/hosts/arm10/data"
+	wsURL := "ws://" + proxySrv.Listener.Addr().String() + "/api/hosts/host-arm/data"
 	client, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
 		Subprotocols: []string{"rex.data.bytes.v1"},
 	})
@@ -100,7 +100,7 @@ func TestProxyMasksUpstreamErrorsAndNormalizesReservedCloseCodes(t *testing.T) {
 	}))
 	defer failSrv.Close()
 
-	resp, err := http.Get(failSrv.URL + "/api/hosts/arm10/control")
+	resp, err := http.Get(failSrv.URL + "/api/hosts/host-arm/control")
 	if err != nil {
 		t.Fatal(err)
 	}

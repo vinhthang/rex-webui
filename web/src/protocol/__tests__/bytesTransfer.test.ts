@@ -41,7 +41,7 @@ describe('rex.data.bytes.v1 upload & download', () => {
   it('completes download only after receiving empty binary half-close and 1000 close', async () => {
     MockBytesWS.last = null;
     const p = downloadRexFile({
-      wsUrl: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      wsUrl: 'ws://127.0.0.1:8767/api/hosts/host-arm/data',
       ticket: 'AAECAwQFBgcICQoLDA0ODw',
       WebSocketCtor: MockBytesWS as unknown as typeof WebSocket,
     });
@@ -67,7 +67,7 @@ describe('rex.data.bytes.v1 upload & download', () => {
     MockBytesWS.last = null;
     const file = new File(['abc123'], 'demo.txt', { type: 'text/plain' });
     const p = uploadRexFileBatch({
-      wsUrl: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      wsUrl: 'ws://127.0.0.1:8767/api/hosts/host-arm/data',
       files: [{ file, ticket: 'AAECAwQFBgcICQoLDA0ODw' }],
       WebSocketCtor: MockBytesWS as unknown as typeof WebSocket,
     });
@@ -85,7 +85,7 @@ describe('rex.data.bytes.v1 upload & download', () => {
   it('rejects and closes socket when welcome frame is malformed', async () => {
     MockBytesWS.last = null;
     const dlP = downloadRexFile({
-      wsUrl: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      wsUrl: 'ws://127.0.0.1:8767/api/hosts/host-arm/data',
       ticket: 'AAECAwQFBgcICQoLDA0ODw',
       WebSocketCtor: MockBytesWS as unknown as typeof WebSocket,
     });
@@ -97,7 +97,7 @@ describe('rex.data.bytes.v1 upload & download', () => {
 
     MockBytesWS.last = null;
     const upP = uploadRexFileBatch({
-      wsUrl: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      wsUrl: 'ws://127.0.0.1:8767/api/hosts/host-arm/data',
       files: [{ file: new File(['abc'], 'a.txt'), ticket: 'AAECAwQFBgcICQoLDA0ODw' }],
       WebSocketCtor: MockBytesWS as unknown as typeof WebSocket,
     });
@@ -113,7 +113,7 @@ describe('rex.data.bytes.v1 upload & download', () => {
     const payload = new Uint8Array(192 * 1024); // 3 x 64 KiB chunks
     const file = new File([payload], 'big.bin');
     const p = uploadRexFileBatch({
-      wsUrl: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      wsUrl: 'ws://127.0.0.1:8767/api/hosts/host-arm/data',
       files: [{ file, ticket: 'AAECAwQFBgcICQoLDA0ODw' }],
       WebSocketCtor: MockBytesWS as unknown as typeof WebSocket,
     });

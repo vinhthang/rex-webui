@@ -18,8 +18,8 @@ func TestMiddlewareEnforcesZeroTrustProxySecretEmailAndOrigin(t *testing.T) {
 	guard := auth.NewGuard(auth.Options{
 		DevLocal:       false,
 		ProxySecret:    "s3cr3t-proxy-token",
-		AllowedEmails:  []string{"thanghv@gmail.com"},
-		AllowedOrigins: []string{"https://rex.vinhthang.dev"},
+		AllowedEmails:  []string{"ops@example.com"},
+		AllowedOrigins: []string{"https://rex.example.com"},
 		PublicPaths:    map[string]bool{"/api/health": true, "/metrics": true},
 	})
 	srv := guard.Wrap(okHandler)
@@ -35,7 +35,7 @@ func TestMiddlewareEnforcesZeroTrustProxySecretEmailAndOrigin(t *testing.T) {
 
 	// 2. Spoofed email without X-Proxy-Auth-Secret is rejected 401
 	req = httptest.NewRequest(http.MethodGet, "/api/hosts", nil)
-	req.Header.Set("X-Auth-Request-Email", "thanghv@gmail.com")
+	req.Header.Set("X-Auth-Request-Email", "ops@example.com")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
@@ -53,9 +53,9 @@ func TestMiddlewareEnforcesZeroTrustProxySecretEmailAndOrigin(t *testing.T) {
 	}
 
 	// 4. WebSocket upgrade with wrong Origin is rejected 403
-	req = httptest.NewRequest(http.MethodGet, "/api/hosts/arm10/control", nil)
+	req = httptest.NewRequest(http.MethodGet, "/api/hosts/host-arm/control", nil)
 	req.Header.Set("X-Proxy-Auth-Secret", "s3cr3t-proxy-token")
-	req.Header.Set("X-Auth-Request-Email", "thanghv@gmail.com")
+	req.Header.Set("X-Auth-Request-Email", "ops@example.com")
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
 	req.Header.Set("Origin", "https://evil.example")
@@ -66,15 +66,15 @@ func TestMiddlewareEnforcesZeroTrustProxySecretEmailAndOrigin(t *testing.T) {
 	}
 
 	// 5. Valid secret + allowlisted email + matching origin passes
-	req = httptest.NewRequest(http.MethodGet, "/api/hosts/arm10/control", nil)
+	req = httptest.NewRequest(http.MethodGet, "/api/hosts/host-arm/control", nil)
 	req.Header.Set("X-Proxy-Auth-Secret", "s3cr3t-proxy-token")
-	req.Header.Set("X-Auth-Request-Email", "ThangHV@gmail.com")
+	req.Header.Set("X-Auth-Request-Email", "Ops@example.com")
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
-	req.Header.Set("Origin", "https://rex.vinhthang.dev")
+	req.Header.Set("Origin", "https://rex.example.com")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Body.String() != "thanghv@gmail.com" {
+	if rec.Code != http.StatusOK || rec.Body.String() != "ops@example.com" {
 		t.Fatalf("valid request got (%d, %q)", rec.Code, rec.Body.String())
 	}
 }
@@ -85,7 +85,7 @@ func TestDevLocalRejectsExternalOriginOnWebSocket(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	req := httptest.NewRequest(http.MethodGet, "/api/hosts/arm10/control", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/hosts/host-arm/control", nil)
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
 	req.Header.Set("Origin", "https://evil.example")

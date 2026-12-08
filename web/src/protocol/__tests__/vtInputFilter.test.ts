@@ -52,7 +52,7 @@ describe('vtInputFilter', () => {
 
     await writeToTerminal(
       term,
-      '\x1b[6n\x1b[c\x1b[>c\x1b[?2026$p\x1b[?2004$p\x1b[?u\x1b]11;?\x1b\\\x1b[?1004hResume with -c\r\n[opc@arm10 ~]$ ',
+      '\x1b[6n\x1b[c\x1b[>c\x1b[?2026$p\x1b[?2004$p\x1b[?u\x1b]11;?\x1b\\\x1b[?1004hResume with -c\r\n[dev@host-arm ~]$ ',
     );
 
     expect(sent).toEqual([]);

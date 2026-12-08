@@ -2,6 +2,7 @@ export interface HostSummary {
   id: string;
   label: string;
   arch?: string;
+  os?: string;
   status: 'online' | 'degraded' | 'connecting';
   api_revision?: number;
   last_error?: string;

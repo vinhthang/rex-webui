@@ -53,7 +53,7 @@ describe('RexTerminalDataStream', () => {
     const apcs: unknown[] = [];
 
     const stream = new RexTerminalDataStream({
-      url: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      url: 'ws://127.0.0.1:8767/api/hosts/host-arm/data',
       wasm,
       fetchTicket: async () => 'AAECAwQFBgcICQoLDA0ODw',
       fetchInitialVt: async () => '\x1b[2J$ ',
@@ -109,7 +109,7 @@ describe('RexTerminalDataStream', () => {
       const vtChunks: string[] = [];
 
       const stream = new RexTerminalDataStream({
-        url: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+        url: 'ws://127.0.0.1:8767/api/hosts/host-arm/data',
         wasm,
         fetchTicket: async () => {
           attempt++;
@@ -146,7 +146,7 @@ describe('RexTerminalDataStream', () => {
     });
 
     const stream = new RexTerminalDataStream({
-      url: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      url: 'ws://127.0.0.1:8767/api/hosts/host-arm/data',
       wasm,
       fetchTicket: async () => 'AAECAwQFBgcICQoLDA0ODw',
       fetchInitialVt: () => initialP,
@@ -189,7 +189,7 @@ describe('RexTerminalDataStream', () => {
     const vtChunks: string[] = [];
 
     const stream = new RexTerminalDataStream({
-      url: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      url: 'ws://127.0.0.1:8767/api/hosts/host-arm/data',
       wasm,
       fetchTicket: async () => 'AAECAwQFBgcICQoLDA0ODw',
       fetchInitialVt: async () => 'FALLBACK_VT',
@@ -216,7 +216,7 @@ describe('RexTerminalDataStream', () => {
     FakeBinaryWS.instances = [];
     const vtChunks2: string[] = [];
     const stream2 = new RexTerminalDataStream({
-      url: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      url: 'ws://127.0.0.1:8767/api/hosts/host-arm/data',
       wasm,
       fetchTicket: async () => 'AAECAwQFBgcICQoLDA0ODw',
       fetchInitialVt: async () => 'CAPPED_FALLBACK',

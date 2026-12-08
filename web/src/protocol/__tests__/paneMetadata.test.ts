@@ -8,10 +8,10 @@ import {
 
 describe('paneMetadata', () => {
   it('formats file:// URIs and home prefixes into concise readable paths', () => {
-    expect(formatShortCwd('file://arm10/home/opc/github/rex-webui', '/home/opc')).toBe('~/github/rex-webui');
-    expect(formatShortCwd('/home/opc', '/home/opc')).toBe('~');
-    expect(formatShortCwd('/home/opc/a/b/c/d', '/home/opc')).toBe('~/…/c/d');
-    expect(formatShortCwd('file://gce10/var/log/caddy', '/home/oracle')).toBe('/var/log/caddy');
+    expect(formatShortCwd('file://host-arm/home/dev/github/rex-webui', '/home/dev')).toBe('~/github/rex-webui');
+    expect(formatShortCwd('/home/dev', '/home/dev')).toBe('~');
+    expect(formatShortCwd('/home/dev/a/b/c/d', '/home/dev')).toBe('~/…/c/d');
+    expect(formatShortCwd('file://host-x64/var/log/caddy', '/home/ops')).toBe('/var/log/caddy');
   });
 
   it('quotes argv cleanly using POSIX single-quoting only when needed', () => {

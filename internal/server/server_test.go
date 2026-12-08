@@ -21,11 +21,11 @@ import (
 )
 
 func TestServerRoutesHealthMetricsHostsAndMe(t *testing.T) {
-	h := hub.New([]config.HostSpec{{ID: "arm10", Label: "arm10", Endpoint: "ssh-exec://arm10"}}, nil)
+	h := hub.New([]config.HostSpec{{ID: "host-arm", Label: "host-arm", Endpoint: "ssh-exec://host-arm"}}, nil)
 	guard := auth.NewGuard(auth.Options{
 		DevLocal:      false,
 		ProxySecret:   "proxy-secret-xyz",
-		AllowedEmails: []string{"thanghv@gmail.com"},
+		AllowedEmails: []string{"ops@example.com"},
 		PublicPaths:   map[string]bool{"/api/health": true, "/metrics": true},
 	})
 	s := server.New(config.Config{Port: 8767}, guard, h, nil, nil)
@@ -54,14 +54,14 @@ func TestServerRoutesHealthMetricsHostsAndMe(t *testing.T) {
 	// /api/me with secret + email returns authenticated profile
 	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
 	req.Header.Set("X-Proxy-Auth-Secret", "proxy-secret-xyz")
-	req.Header.Set("X-Auth-Request-Email", "thanghv@gmail.com")
+	req.Header.Set("X-Auth-Request-Email", "ops@example.com")
 	rec = httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("/api/me got %d", rec.Code)
 	}
 	var payload map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil || payload["email"] != "thanghv@gmail.com" {
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil || payload["email"] != "ops@example.com" {
 		t.Fatalf("unexpected /api/me payload: %s (%v)", rec.Body.String(), err)
 	}
 }
@@ -150,7 +150,7 @@ func TestFleetSSEEmitsHeartbeatComments(t *testing.T) {
 }
 
 func TestMetricsProtectedOnMainMuxAndServedOnMetricsHandler(t *testing.T) {
-	h := hub.New([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, nil)
+	h := hub.New([]config.HostSpec{{ID: "host-arm", Label: "host-arm"}}, nil)
 	guard := auth.NewGuard(auth.Options{
 		DevLocal:      false,
 		ProxySecret:   "proxy-auth-val",
@@ -190,8 +190,8 @@ func TestServerEdgePathsAndSSEDefaultHeartbeat(t *testing.T) {
 	sZero := server.New(config.Config{
 		Port:     8767,
 		DevLocal: true,
-		Hosts:    []config.HostSpec{{ID: "arm10", Label: "arm10"}},
-	}, nil, hub.New([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, nil), nil, fstest.MapFS{})
+		Hosts:    []config.HostSpec{{ID: "host-arm", Label: "host-arm"}},
+	}, nil, hub.New([]config.HostSpec{{ID: "host-arm", Label: "host-arm"}}, nil), nil, fstest.MapFS{})
 	ts := httptest.NewServer(sZero.Handler())
 	defer ts.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -212,7 +212,7 @@ func TestServerEdgePathsAndSSEDefaultHeartbeat(t *testing.T) {
 
 	// 3. proxyHostWS returns 503 when dial == nil, and 404 for unknown host when dial != nil
 	rec503 := httptest.NewRecorder()
-	sZero.Handler().ServeHTTP(rec503, httptest.NewRequest(http.MethodGet, "/api/hosts/arm10/control", nil))
+	sZero.Handler().ServeHTTP(rec503, httptest.NewRequest(http.MethodGet, "/api/hosts/host-arm/control", nil))
 	if rec503.Code != http.StatusServiceUnavailable {
 		t.Fatalf("nil dialer got %d want 503", rec503.Code)
 	}
@@ -248,7 +248,7 @@ func TestServerEdgePathsAndSSEDefaultHeartbeat(t *testing.T) {
 	}))
 	defer mockCtrl.Close()
 
-	h := hub.New([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, func(ctx context.Context, _ config.HostSpec) (net.Conn, error) {
+	h := hub.New([]config.HostSpec{{ID: "host-arm", Label: "host-arm"}}, func(ctx context.Context, _ config.HostSpec) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", mockCtrl.Listener.Addr().String())
 	})
 	hCtx, hCancel := context.WithCancel(context.Background())

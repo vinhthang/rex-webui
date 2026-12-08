@@ -18,6 +18,8 @@ type HostSpec struct {
 	Endpoint string `json:"endpoint"`
 	RexBin   string `json:"rex_bin"`
 	Arch     string `json:"arch,omitempty"`
+	OS       string `json:"os,omitempty"`
+	Shell    string `json:"shell,omitempty"`
 }
 
 type AuthSSHConfig struct {
@@ -217,9 +219,31 @@ func ParseHostSpec(raw string) (HostSpec, error) {
 	}
 
 	q := u.Query()
+	osName := strings.ToLower(strings.TrimSpace(q.Get("os")))
+	if osName == "macos" {
+		osName = "darwin"
+	}
+	switch osName {
+	case "", "linux", "darwin", "windows":
+	default:
+		return HostSpec{}, fmt.Errorf("unsupported host os %q in %q", q.Get("os"), endpoint)
+	}
+	shell := strings.ToLower(strings.TrimSpace(q.Get("shell")))
+	switch shell {
+	case "", "posix", "cmd", "powershell":
+	default:
+		return HostSpec{}, fmt.Errorf("unsupported host shell %q in %q", q.Get("shell"), endpoint)
+	}
 	rexBin := q.Get("rex_bin")
 	if rexBin == "" {
-		rexBin = "/usr/bin/rex"
+		switch osName {
+		case "windows":
+			rexBin = "rex.exe"
+		case "darwin":
+			rexBin = "/opt/homebrew/bin/rex"
+		default:
+			rexBin = "/usr/bin/rex"
+		}
 	}
 	label := q.Get("label")
 	if label == "" {
@@ -234,5 +258,7 @@ func ParseHostSpec(raw string) (HostSpec, error) {
 		Endpoint: u.String(),
 		RexBin:   rexBin,
 		Arch:     arch,
+		OS:       osName,
+		Shell:    shell,
 	}, nil
 }

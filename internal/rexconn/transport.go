@@ -190,11 +190,6 @@ func (m *Manager) Dial(ctx context.Context, host config.HostSpec) (net.Conn, err
 	if err != nil {
 		return nil, err
 	}
-	rexBin := host.RexBin
-	if rexBin == "" {
-		rexBin = "/usr/bin/rex"
-	}
-
 	switch u.Scheme {
 	case "unix":
 		path := u.Path
@@ -207,15 +202,15 @@ func (m *Manager) Dial(ctx context.Context, host config.HostSpec) (net.Conn, err
 		if u.User != nil && u.User.Username() != "" {
 			alias = u.User.Username() + "@" + alias
 		}
-		return dialSSHExec(ctx, m.opts.SSHBinary, host.ID, alias, rexBin)
+		return dialSSHExec(ctx, m.opts.SSHBinary, host.ID, alias, host)
 	case "ssh":
-		return m.dialSSHNative(ctx, host, u, rexBin)
+		return m.dialSSHNative(ctx, host, u)
 	default:
 		return nil, fmt.Errorf("unsupported scheme %q", u.Scheme)
 	}
 }
 
-func (m *Manager) dialSSHNative(ctx context.Context, host config.HostSpec, u *url.URL, rexBin string) (net.Conn, error) {
+func (m *Manager) dialSSHNative(ctx context.Context, host config.HostSpec, u *url.URL) (net.Conn, error) {
 	if m.signer == nil {
 		return nil, errors.New("ssh dial requires SSH_PRIVATE_KEY or SSH_PRIVATE_KEY_PATH")
 	}
@@ -261,7 +256,7 @@ func (m *Manager) dialSSHNative(ctx context.Context, host config.HostSpec, u *ur
 		_ = sess.Close()
 		return nil, err
 	}
-	cmd := shellSingleQuote(rexBin) + " __internal dial-stdio"
+	cmd := FormatRemoteDialCommand(host)
 	if err := sess.Start(cmd); err != nil {
 		_ = stdin.Close()
 		_ = sess.Close()
@@ -467,8 +462,14 @@ func (lb *limitedBuffer) String() string {
 	return lb.buf.String()
 }
 
-func dialSSHExec(ctx context.Context, sshBin, hostID, alias, rexBin string) (net.Conn, error) {
-	remoteCmd := fmt.Sprintf("export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\" && exec %s __internal dial-stdio", shellSingleQuote(rexBin))
+func dialSSHExec(ctx context.Context, sshBin, hostID, alias string, host config.HostSpec) (net.Conn, error) {
+	dialCmd := FormatRemoteDialCommand(host)
+	var remoteCmd string
+	if strings.EqualFold(host.OS, "windows") || host.Shell == "cmd" || host.Shell == "powershell" {
+		remoteCmd = dialCmd
+	} else {
+		remoteCmd = fmt.Sprintf("export PATH=\"$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH\" && exec %s", dialCmd)
+	}
 	cmd := exec.Command(sshBin, "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-T", "--", alias, remoteCmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -538,6 +539,52 @@ func dialSSHExec(ctx context.Context, sshBin, hostID, alias, rexBin string) (net
 
 func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
+func isSafeBareWindowsToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		isDigit := c >= '0' && c <= '9'
+		switch {
+		case isAlpha || isDigit:
+		case c == '_' || c == '.' || c == '/' || c == ':' || c == '\\' || c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// FormatRemoteDialCommand formats the remote `rex __internal dial-stdio` command
+// for POSIX shells, Windows cmd.exe, or Windows PowerShell.
+func FormatRemoteDialCommand(host config.HostSpec) string {
+	bin := strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(host.RexBin))
+	if bin == "" {
+		switch strings.ToLower(strings.TrimSpace(host.OS)) {
+		case "windows":
+			bin = "rex.exe"
+		case "darwin", "macos":
+			bin = "/opt/homebrew/bin/rex"
+		default:
+			bin = "/usr/bin/rex"
+		}
+	}
+	shell := strings.ToLower(strings.TrimSpace(host.Shell))
+	osName := strings.ToLower(strings.TrimSpace(host.OS))
+	if shell == "powershell" {
+		return "& '" + strings.ReplaceAll(bin, "'", "''") + "' __internal dial-stdio"
+	}
+	if osName == "windows" || shell == "cmd" {
+		if isSafeBareWindowsToken(bin) {
+			return bin + " __internal dial-stdio"
+		}
+		return `"` + strings.ReplaceAll(bin, `"`, `\"`) + `" __internal dial-stdio`
+	}
+	return shellSingleQuote(bin) + " __internal dial-stdio"
 }
 
 type stdioConn struct {

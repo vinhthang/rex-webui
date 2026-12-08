@@ -9,9 +9,9 @@ describe('FileExplorerDrawer', () => {
     let resolveSlow!: (v: ListDirResult) => void;
     const listDir = vi.fn(async (_sid: string, _bid: string, path: string): Promise<ListDirResult> => {
       if (path === '') {
-        return { path: '/home/opc', entries: [{ name: 'slow-dir' }] };
+        return { path: '/home/dev', entries: [{ name: 'slow-dir' }] };
       }
-      if (path === '/home/opc/slow-dir') {
+      if (path === '/home/dev/slow-dir') {
         return new Promise<ListDirResult>((res) => {
           resolveSlow = res;
         });
@@ -23,7 +23,7 @@ describe('FileExplorerDrawer', () => {
     const { rerender } = render(
       <FileExplorerDrawer
         open={true}
-        hostId="arm10"
+        hostId="host-arm"
         sessionId="s:1"
         blockId="b:1"
         control={control}
@@ -33,9 +33,9 @@ describe('FileExplorerDrawer', () => {
 
     await vi.waitFor(() => expect(screen.getByText('slow-dir')).toBeInTheDocument());
 
-    // Start slow navigation into /home/opc/slow-dir
+    // Start slow navigation into /home/dev/slow-dir
     fireEvent.click(screen.getByText('slow-dir'));
-    await vi.waitFor(() => expect(listDir).toHaveBeenCalledWith('s:1', 'b:1', '/home/opc/slow-dir'));
+    await vi.waitFor(() => expect(listDir).toHaveBeenCalledWith('s:1', 'b:1', '/home/dev/slow-dir'));
 
     // Navigate quickly to /tmp which resolves first
     const input = screen.getByLabelText('Remote directory path');
@@ -43,8 +43,8 @@ describe('FileExplorerDrawer', () => {
     fireEvent.submit(input.closest('form')!);
     await vi.waitFor(() => expect(screen.getByText('fresh.txt')).toBeInTheDocument());
 
-    // Now resolve the stale /home/opc/slow-dir response -> must be ignored!
-    resolveSlow({ path: '/home/opc/slow-dir', entries: [{ name: 'stale.txt', file: { size: 5 } }] });
+    // Now resolve the stale /home/dev/slow-dir response -> must be ignored!
+    resolveSlow({ path: '/home/dev/slow-dir', entries: [{ name: 'stale.txt', file: { size: 5 } }] });
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByText('stale.txt')).toBeNull();
     expect(screen.getByText('fresh.txt')).toBeInTheDocument();
@@ -55,7 +55,7 @@ describe('FileExplorerDrawer', () => {
     rerender(
       <FileExplorerDrawer
         open={true}
-        hostId="gce10"
+        hostId="host-x64"
         sessionId="s:2"
         blockId="b:2"
         control={control}
@@ -111,7 +111,7 @@ describe('FileExplorerDrawer', () => {
       render(
         <FileExplorerDrawer
           open={true}
-          hostId="arm10"
+          hostId="host-arm"
           sessionId="s:1"
           blockId="b:1"
           control={control}
