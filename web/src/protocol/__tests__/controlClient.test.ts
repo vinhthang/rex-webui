@@ -367,4 +367,36 @@ describe('RexControlClient', () => {
       vi.useRealTimers();
     }
   });
+
+  it('continues blob_read pagination when server assigns blob id 0', async () => {
+    FakeWebSocket.instances = [];
+    const client = new RexControlClient({
+      url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+      WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+    });
+    const connectP = client.connect();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0];
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(1));
+    ws.emitServer({ type: 'welcome', api_revision: 31, client: { resumed: false } });
+    await connectP;
+
+    const fmtP = client.terminalFormatText('session:1', 'block:1');
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(2));
+    const req1 = JSON.parse(ws.sent[1]);
+    ws.emitServer({ type: 'response', id: req1.id, seq: 1, payload: { content: 'part1-', id: 0, eof: false } });
+
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(3));
+    const req2 = JSON.parse(ws.sent[2]);
+    expect(req2.method).toBe('com.superlogical.terminal.blob_read');
+    ws.emitServer({ type: 'response', id: req2.id, seq: 2, payload: { content: 'part2-', id: 0, eof: false } });
+
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(4));
+    const req3 = JSON.parse(ws.sent[3]);
+    expect(req3.method).toBe('com.superlogical.terminal.blob_read');
+    ws.emitServer({ type: 'response', id: req3.id, seq: 3, payload: { content: 'part3', id: 0, eof: true } });
+
+    await expect(fmtP).resolves.toBe('part1-part2-part3');
+    client.close();
+  });
 });

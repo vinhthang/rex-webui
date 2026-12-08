@@ -461,7 +461,7 @@ export class RexControlClient {
         offset += new TextEncoder().encode(chunk.content).length;
       }
       eof = Boolean(chunk.eof);
-      if (!chunk.id || eof || !chunk.content) break;
+      if (chunk.id === undefined || chunk.id === null || eof || !chunk.content) break;
       id = chunk.id;
     }
     return combined;
