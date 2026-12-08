@@ -30,44 +30,20 @@ import { MobileActionSheet } from './components/MobileActionSheet';
 import { MobileHomeScreen } from './components/MobileHomeScreen';
 import { MobileKeybar } from './components/MobileKeybar';
 import { SplitStage } from './components/SplitStage';
+import { useFleet } from './hooks/useFleet';
+import { useViewport } from './hooks/useViewport';
 import { RexControlClient } from './protocol/controlClient';
-import {
-  computeOwnershipAction,
-  MOBILE_BREAKPOINT_PX,
-  OwnershipCoordinator,
-} from './protocol/ownership';
+import { computeOwnershipAction, OwnershipCoordinator } from './protocol/ownership';
 import { selectTrustedResumeCommand } from './protocol/paneMetadata';
 import { loadSnapshotWasm, type SnapshotWasmCodec } from './protocol/snapshotWasm';
-import { installVisualViewportVars } from './protocol/visualViewport';
 import type {
   AttentionItem,
   DiagnosticEvent,
-  FleetSnapshot,
-  HostSummary,
   PaneMetadata,
   SessionSummary,
   SessionView,
   WindowView,
 } from './protocol/types';
-
-const FONT_STORAGE_KEY = 'rex-webui:font-size';
-const MIN_FONT = 10;
-const MAX_FONT = 22;
-
-function clampFontSize(n: number): number {
-  return Math.min(MAX_FONT, Math.max(MIN_FONT, n));
-}
-
-function readInitialFontSize(): number {
-  if (typeof window !== 'undefined') {
-    const saved = Number(window.localStorage?.getItem(FONT_STORAGE_KEY));
-    if (Number.isFinite(saved) && saved >= MIN_FONT && saved <= MAX_FONT) {
-      return saved;
-    }
-    if (window.innerWidth < 900) return 12;
-  }
-  return 13;
-}
 
 function collectBlockIds(win: WindowView | undefined): string[] {
   if (!win?.layers) return [];
@@ -94,11 +70,23 @@ function summarizeDiagnosticEvent(evType: string, payload: any): string {
 }
 
 export function App() {
-  const [fleet, setFleet] = useState<FleetSnapshot>({ hosts: [], attention: [] });
+  const { fleet, selectedHostId, setSelectedHostId, activeHost } = useFleet();
+  const {
+    viewportWidth,
+    viewportHeight,
+    isMobile,
+    sidebarOpen,
+    setSidebarOpen,
+    mobileScreen,
+    navigateMobileTerminal,
+    navigateMobileHome: navigateViewportHome,
+    fontSize,
+    stepFontSize,
+  } = useViewport();
+
   const [localAttention, setLocalAttention] = useState<Record<string, AttentionItem>>({});
   const [paneMetaByBlock, setPaneMetaByBlock] = useState<Record<string, PaneMetadata>>({});
   const [wasm, setWasm] = useState<SnapshotWasmCodec | null>(null);
-  const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessionView, setSessionView] = useState<SessionView | null>(null);
@@ -106,16 +94,7 @@ export function App() {
   const [controlStatus, setControlStatus] = useState<'connecting' | 'open' | 'reconnecting' | 'closed'>('closed');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  const [viewportWidth, setViewportWidth] = useState<number>(() =>
-    typeof window !== 'undefined' ? window.innerWidth : 1440,
-  );
-  const [viewportHeight, setViewportHeight] = useState<number>(() =>
-    typeof window !== 'undefined' ? window.visualViewport?.height || window.innerHeight : 900,
-  );
   const [viewOnlyLocked, setViewOnlyLocked] = useState(false);
-  const [mobileScreen, setMobileScreen] = useState<'home' | 'terminal'>(() =>
-    typeof window !== 'undefined' && window.location.hash === '#terminal' ? 'terminal' : 'home',
-  );
   const [mobileRawMode, setMobileRawMode] = useState(false);
   const [mobileKeysOpen, setMobileKeysOpen] = useState(false);
   const [mobileReaderOpen, setMobileReaderOpen] = useState(false);
@@ -126,14 +105,10 @@ export function App() {
   const [desktopComposerOpen, setDesktopComposerOpen] = useState(false);
   const readerRef = useRef<HTMLDivElement | null>(null);
 
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= MOBILE_BREAKPOINT_PX : true,
-  );
   const [inboxOpen, setInboxOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [diagEvents, setDiagEvents] = useState<DiagnosticEvent[]>([]);
-  const [fontSize, setFontSize] = useState<number>(readInitialFontSize);
   const [newSessionName, setNewSessionName] = useState('');
   const [showNewSessionInput, setShowNewSessionInput] = useState(false);
   const [editingWindowId, setEditingWindowId] = useState<string | null>(null);
@@ -147,51 +122,6 @@ export function App() {
   const pendingJumpRef = useRef<{ hostId: string; sessionId: string; blockId?: string } | null>(null);
 
   const ownershipMode = computeOwnershipAction(viewportWidth, viewOnlyLocked);
-  const isMobile = viewportWidth < MOBILE_BREAKPOINT_PX;
-
-  useEffect(() => {
-    try {
-      window.localStorage?.setItem(FONT_STORAGE_KEY, String(fontSize));
-    } catch {
-      // Ignore storage quota / privacy mode errors
-    }
-  }, [fontSize]);
-
-  // Global font zoom shortcuts (Cmd/Ctrl + = / - / 0)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey)) return;
-      if (e.key === '=' || e.key === '+') {
-        e.preventDefault();
-        setFontSize((s) => clampFontSize(s + 1));
-      } else if (e.key === '-') {
-        e.preventDefault();
-        setFontSize((s) => clampFontSize(s - 1));
-      } else if (e.key === '0') {
-        e.preventDefault();
-        setFontSize(isMobile ? 12 : 13);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isMobile]);
-
-  // Track visualViewport for Android/iOS soft-keyboard resize & browser Back navigation
-  useEffect(() => {
-    const vvHandle = installVisualViewportVars(document, window, (snap) => {
-      setViewportWidth(snap.width);
-      setViewportHeight(snap.height);
-      setSidebarOpen((prev) => (snap.width < MOBILE_BREAKPOINT_PX ? false : prev || true));
-    });
-    const onPopState = () => {
-      setMobileScreen(window.location.hash === '#terminal' ? 'terminal' : 'home');
-    };
-    window.addEventListener('popstate', onPopState);
-    return () => {
-      vvHandle.dispose();
-      window.removeEventListener('popstate', onPopState);
-    };
-  }, []);
 
   // Load ghostsnp.wasm once
   useEffect(() => {
@@ -206,39 +136,6 @@ export function App() {
       });
     return () => {
       alive = false;
-    };
-  }, []);
-
-  // SSE subscription for cross-host fleet status & OSC 7501 attention items
-  useEffect(() => {
-    let es: EventSource | null = null;
-    void fetch('/api/hosts')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((snap: FleetSnapshot | null) => {
-        if (snap) {
-          setFleet(snap);
-          setSelectedHostId((cur) => cur ?? snap.hosts[0]?.id ?? null);
-        }
-      })
-      .catch(() => {});
-
-    try {
-      es = new EventSource('/api/fleet/events');
-      es.addEventListener('fleet', (ev) => {
-        try {
-          const snap = JSON.parse((ev as MessageEvent).data) as FleetSnapshot;
-          setFleet(snap);
-          setSelectedHostId((cur) => cur ?? snap.hosts[0]?.id ?? null);
-        } catch {
-          // Ignore malformed event
-        }
-      });
-    } catch {
-      // SSE unavailable in some test environments
-    }
-
-    return () => {
-      es?.close();
     };
   }, []);
 
@@ -631,7 +528,6 @@ export function App() {
     (i) => i.state === 'done' || i.state === 'blocked' || i.state === 'error',
   ).length;
 
-  const activeHost: HostSummary | undefined = fleet.hosts.find((h) => h.id === selectedHostId);
   const activeSessionLabel =
     sessions.find((s) => s.session_id === activeSessionId)?.label ||
     sessionView?.label ||
@@ -651,21 +547,11 @@ export function App() {
     setDiagnosticsOpen(target === 'diagnostics' ? (v) => !v : false);
   };
 
-  const navigateMobileTerminal = () => {
-    setMobileScreen('terminal');
-    if (typeof window !== 'undefined' && window.location.hash !== '#terminal') {
-      window.history.pushState({ rexMobile: 'terminal' }, '', '#terminal');
-    }
-  };
-
-  const navigateMobileHome = () => {
+  const navigateMobileHome = useCallback(() => {
     setMobileSheetOpen(false);
     setMobileReaderOpen(false);
-    setMobileScreen('home');
-    if (typeof window !== 'undefined' && window.location.hash === '#terminal') {
-      window.history.replaceState({ rexMobile: 'home' }, '', window.location.pathname + window.location.search);
-    }
-  };
+    navigateViewportHome();
+  }, [navigateViewportHome]);
 
   const refreshReaderText = useCallback(async () => {
     const ctrl = controlRef.current;
@@ -1120,7 +1006,7 @@ export function App() {
           }}
           onZoomBlock={() => void handleZoom()}
           onUndoClose={() => void handleUndoClose()}
-          onFontChange={(delta) => setFontSize((s) => clampFontSize(s + delta))}
+          onFontChange={(delta) => stepFontSize(delta)}
           onOpenFiles={() => toggleDrawer('files')}
           onOpenInbox={() => toggleDrawer('inbox')}
           onOpenSearch={() => setMobileSearchSignal((n) => n + 1)}
@@ -1221,7 +1107,7 @@ export function App() {
               type="button"
               className="btn-xs"
               aria-label="Decrease font size"
-              onClick={() => setFontSize((s) => clampFontSize(s - 1))}
+              onClick={() => stepFontSize(-1)}
             >
               <Minus size={11} />
             </button>
@@ -1230,7 +1116,7 @@ export function App() {
               type="button"
               className="btn-xs"
               aria-label="Increase font size"
-              onClick={() => setFontSize((s) => clampFontSize(s + 1))}
+              onClick={() => stepFontSize(1)}
             >
               <Plus size={11} />
             </button>
