@@ -135,7 +135,7 @@ func (h *Hub) Snapshot() FleetSnapshot {
 }
 
 func (h *Hub) Subscribe() (<-chan FleetSnapshot, func()) {
-	ch := make(chan FleetSnapshot, 8)
+	ch := make(chan FleetSnapshot, 1)
 	h.subsMu.Lock()
 	h.subs[ch] = struct{}{}
 	h.subsMu.Unlock()
@@ -152,10 +152,14 @@ func (h *Hub) notify() {
 	h.subsMu.Lock()
 	defer h.subsMu.Unlock()
 	for ch := range h.subs {
+		// Evict any unread older snapshot so slow SSE clients always get the latest state.
+		select {
+		case <-ch:
+		default:
+		}
 		select {
 		case ch <- snap:
 		default:
-			// Coalesce bursty updates for slow SSE clients
 		}
 	}
 }
