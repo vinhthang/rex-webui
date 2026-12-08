@@ -99,4 +99,147 @@ describe('RexTerminalDataStream', () => {
 
     stream.stop();
   });
+
+  it('retries with exponential backoff when fetchTicket rejects instead of dying', async () => {
+    vi.useFakeTimers();
+    try {
+      FakeBinaryWS.instances = [];
+      const wasm = await loadSnapshotWasm(readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm')));
+      let attempt = 0;
+      const vtChunks: string[] = [];
+
+      const stream = new RexTerminalDataStream({
+        url: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+        wasm,
+        fetchTicket: async () => {
+          attempt++;
+          if (attempt === 1) throw new Error('temporary 503');
+          return 'AAECAwQFBgcICQoLDA0ODw';
+        },
+        fetchInitialVt: async () => '',
+        onVtData: (bytes) => vtChunks.push(new TextDecoder().decode(bytes)),
+        WebSocketCtor: FakeBinaryWS as unknown as typeof WebSocket,
+      });
+
+      stream.start();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(attempt).toBeGreaterThanOrEqual(2);
+      expect(FakeBinaryWS.instances).toHaveLength(1);
+
+      const ws = FakeBinaryWS.instances[0];
+      ws.emitBinary(makeWelcomeFrame(1n));
+      ws.emitBinary(new TextEncoder().encode('hello-after-retry'));
+      expect(vtChunks.join('')).toBe('hello-after-retry');
+      stream.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves initialVt ordering before resumed live chunks when socket drops mid-hydration', async () => {
+    FakeBinaryWS.instances = [];
+    const wasm = await loadSnapshotWasm(readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm')));
+    const vtChunks: string[] = [];
+    let resolveInitial!: (v: string) => void;
+    const initialP = new Promise<string>((res) => {
+      resolveInitial = res;
+    });
+
+    const stream = new RexTerminalDataStream({
+      url: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      wasm,
+      fetchTicket: async () => 'AAECAwQFBgcICQoLDA0ODw',
+      fetchInitialVt: () => initialP,
+      onVtData: (bytes) => vtChunks.push(new TextDecoder().decode(bytes)),
+      WebSocketCtor: FakeBinaryWS as unknown as typeof WebSocket,
+    });
+
+    stream.start();
+    await vi.waitFor(() => expect(FakeBinaryWS.instances).toHaveLength(1));
+    const ws1 = FakeBinaryWS.instances[0];
+    await vi.waitFor(() => expect(ws1.sent).toHaveLength(1));
+    ws1.emitBinary(makeWelcomeFrame(10n));
+
+    const snap = encodeTestSnapshot(80, 24, new TextEncoder().encode('snap'));
+    const tail1 = new TextEncoder().encode('TAIL1|');
+    const combined = new Uint8Array(snap.length + tail1.length);
+    combined.set(snap, 0);
+    combined.set(tail1, snap.length);
+    ws1.emitBinary(combined);
+
+    // Drop and resume BEFORE fetchInitialVt resolves
+    ws1.close(1006, 'drop mid-hydration');
+    await vi.waitFor(() => expect(FakeBinaryWS.instances).toHaveLength(2));
+    const ws2 = FakeBinaryWS.instances[1];
+    await vi.waitFor(() => expect(ws2.sent).toHaveLength(1));
+    ws2.emitBinary(makeWelcomeFrame(10n));
+    ws2.emitBinary(new TextEncoder().encode('LIVE_AFTER'));
+
+    // Before hydration resolves, resumed live bytes must stay queued (not overtake initialVt)
+    expect(vtChunks).toEqual([]);
+
+    resolveInitial('INITIAL_SCREEN|');
+    await vi.waitFor(() => expect(vtChunks.join('')).toBe('INITIAL_SCREEN|TAIL1|LIVE_AFTER'));
+    stream.stop();
+  });
+
+  it('does not push raw binary bytes to xterm when WASM scan returns error or exceeds maxSnapshotBytes', async () => {
+    FakeBinaryWS.instances = [];
+    const wasm = await loadSnapshotWasm(readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm')));
+    const vtChunks: string[] = [];
+
+    const stream = new RexTerminalDataStream({
+      url: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      wasm,
+      fetchTicket: async () => 'AAECAwQFBgcICQoLDA0ODw',
+      fetchInitialVt: async () => 'FALLBACK_VT',
+      onVtData: (bytes) => vtChunks.push(new TextDecoder().decode(bytes)),
+      WebSocketCtor: FakeBinaryWS as unknown as typeof WebSocket,
+    });
+
+    stream.start();
+    await vi.waitFor(() => expect(FakeBinaryWS.instances).toHaveLength(1));
+    const ws1 = FakeBinaryWS.instances[0];
+    await vi.waitFor(() => expect(ws1.sent).toHaveLength(1));
+    ws1.emitBinary(makeWelcomeFrame(20n));
+
+    // Corrupt CRC inside snapshot
+    const corrupt = encodeTestSnapshot(80, 24, new Uint8Array([1, 2, 3, 4]));
+    corrupt[corrupt.length - 12] ^= 0xff;
+    ws1.emitBinary(corrupt);
+
+    await vi.waitFor(() => expect(vtChunks.join('')).toBe('FALLBACK_VT'));
+    expect(vtChunks.join('')).not.toContain('GHOSTSNP');
+    stream.stop();
+
+    // Case 2: oversized incomplete snapshot aborted via maxSnapshotBytes
+    FakeBinaryWS.instances = [];
+    const vtChunks2: string[] = [];
+    const stream2 = new RexTerminalDataStream({
+      url: 'ws://127.0.0.1:8767/api/hosts/arm10/data',
+      wasm,
+      fetchTicket: async () => 'AAECAwQFBgcICQoLDA0ODw',
+      fetchInitialVt: async () => 'CAPPED_FALLBACK',
+      onVtData: (bytes) => vtChunks2.push(new TextDecoder().decode(bytes)),
+      WebSocketCtor: FakeBinaryWS as unknown as typeof WebSocket,
+      maxSnapshotBytes: 32,
+    });
+    stream2.start();
+    await vi.waitFor(() => expect(FakeBinaryWS.instances).toHaveLength(1));
+    const ws2 = FakeBinaryWS.instances[0];
+    await vi.waitFor(() => expect(ws2.sent).toHaveLength(1));
+    ws2.emitBinary(makeWelcomeFrame(21n));
+
+    // Valid GHOSTSNP header + >32 byte payload without TAG_FINISH
+    const bigHeader = new Uint8Array(64);
+    bigHeader.set(new TextEncoder().encode('GHOSTSNP'), 0);
+    new DataView(bigHeader.buffer).setUint16(8, 1, true);
+    new DataView(bigHeader.buffer).setUint16(10, 2, true);
+    new DataView(bigHeader.buffer).setUint32(12, 1024, true);
+    ws2.emitBinary(bigHeader);
+
+    await vi.waitFor(() => expect(vtChunks2.join('')).toBe('CAPPED_FALLBACK'));
+    expect(vtChunks2.join('')).not.toContain('GHOSTSNP');
+    stream2.stop();
+  });
 });

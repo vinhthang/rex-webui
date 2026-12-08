@@ -37,6 +37,18 @@ export interface DataStreamOptions {
   onApc?: (msg: RexApcMessage) => void;
   onClosedForever?: (code: number, reason: string) => void;
   WebSocketCtor?: typeof WebSocket;
+  maxSnapshotBytes?: number;
+}
+
+const DEFAULT_MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+const GHOSTSNP_MAGIC = new TextEncoder().encode('GHOSTSNP');
+
+function matchesGhostMagicPrefix(bytes: Uint8Array): boolean {
+  const n = Math.min(bytes.length, GHOSTSNP_MAGIC.length);
+  for (let i = 0; i < n; i++) {
+    if (bytes[i] !== GHOSTSNP_MAGIC[i]) return false;
+  }
+  return true;
 }
 
 export class RexTerminalDataStream {
@@ -47,6 +59,7 @@ export class RexTerminalDataStream {
   private reconnectToken: Uint8Array | null = null;
   private receivedBytes = 0n;
   private phase: 'snapshot' | 'hydrating' | 'streaming' = 'snapshot';
+  private hydrationGen = 0;
   private snapChunks: Uint8Array[] = [];
   private snapLenTotal = 0;
   private postSnapQueue: Uint8Array[] = [];
@@ -75,27 +88,57 @@ export class RexTerminalDataStream {
     if (ws) ws.close(1000, '');
   }
 
+  private scheduleReconnect(canResume: boolean): void {
+    if (this.stopped) return;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    const delayMs = Math.min(4000, 50 * Math.pow(2, this.retryCount++));
+    if (delayMs === 50) {
+      queueMicrotask(() => {
+        if (!this.stopped) void this.openConnection(canResume);
+      });
+    } else {
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        if (!this.stopped) void this.openConnection(canResume);
+      }, delayMs);
+    }
+  }
+
   private async openConnection(resume: boolean): Promise<void> {
     if (this.stopped) return;
 
     let handshakeFrame: Uint8Array;
-    if (resume && this.reconnectToken) {
-      handshakeFrame = buildResumeFrame(this.reconnectToken, this.receivedBytes);
-      this.phase = 'streaming';
-    } else {
-      const ticket = decodeBase64Url16(await this.opts.fetchTicket());
-      if (this.stopped) return;
-      handshakeFrame = buildHelloFrame(ticket);
-      this.receivedBytes = 0n;
-      this.phase = 'snapshot';
-      this.snapChunks = [];
-      this.snapLenTotal = 0;
-      this.postSnapQueue = [];
-      this.demuxer = null;
-    }
+    let ws: WebSocket;
+    try {
+      if (resume && this.reconnectToken) {
+        handshakeFrame = buildResumeFrame(this.reconnectToken, this.receivedBytes);
+        if (this.phase !== 'hydrating') {
+          this.phase = 'streaming';
+        }
+      } else {
+        const ticket = decodeBase64Url16(await this.opts.fetchTicket());
+        if (this.stopped) return;
+        handshakeFrame = buildHelloFrame(ticket);
+        this.receivedBytes = 0n;
+        this.hydrationGen++;
+        this.phase = 'snapshot';
+        this.snapChunks = [];
+        this.snapLenTotal = 0;
+        this.postSnapQueue = [];
+        this.demuxer = null;
+      }
 
-    const ws = new this.WebSocketCtor(this.opts.url, 'rex.data.terminal.v1');
-    ws.binaryType = 'arraybuffer';
+      ws = new this.WebSocketCtor(this.opts.url, 'rex.data.terminal.v1');
+      ws.binaryType = 'arraybuffer';
+    } catch {
+      if (!this.stopped) {
+        this.scheduleReconnect(false);
+      }
+      return;
+    }
     this.ws = ws;
     let welcomed = false;
 
@@ -110,7 +153,14 @@ export class RexTerminalDataStream {
       if (!bytes) return;
 
       if (!welcomed) {
-        const msg = parseDataWelcome(bytes);
+        let msg: ReturnType<typeof parseDataWelcome>;
+        try {
+          msg = parseDataWelcome(bytes);
+        } catch {
+          this.reconnectToken = null;
+          ws.close(1002, 'malformed welcome');
+          return;
+        }
         if (msg.kind === 'reject') {
           this.reconnectToken = null;
           ws.close(1000, 'rejected');
@@ -141,16 +191,7 @@ export class RexTerminalDataStream {
         return;
       }
       const canResume = welcomed && this.reconnectToken !== null && ev.code !== 1013;
-      const delayMs = Math.min(4000, 50 * Math.pow(2, this.retryCount++));
-      if (delayMs === 50) {
-        queueMicrotask(() => {
-          if (!this.stopped) void this.openConnection(canResume);
-        });
-      } else {
-        this.retryTimer = setTimeout(() => {
-          void this.openConnection(canResume);
-        }, delayMs);
-      }
+      this.scheduleReconnect(canResume);
     };
   }
 
@@ -164,8 +205,37 @@ export class RexTerminalDataStream {
       return;
     }
 
+    const maxCap = this.opts.maxSnapshotBytes ?? DEFAULT_MAX_SNAPSHOT_BYTES;
+    if (this.snapLenTotal + chunk.length > maxCap) {
+      const joined = concatChunks([...this.snapChunks, chunk], this.snapLenTotal + chunk.length);
+      this.snapChunks = [];
+      this.snapLenTotal = 0;
+      if (matchesGhostMagicPrefix(joined)) {
+        this.phase = 'hydrating';
+        void this.hydrateInitialScreen(this.hydrationGen);
+      } else {
+        this.phase = 'streaming';
+        this.demuxer?.push(joined);
+      }
+      return;
+    }
+
     this.snapChunks.push(chunk);
     this.snapLenTotal += chunk.length;
+
+    const first = this.snapChunks[0];
+    if (!matchesGhostMagicPrefix(first) || (this.snapLenTotal < 10 && !matchesGhostMagicPrefix(concatChunks(this.snapChunks, this.snapLenTotal)))) {
+      const joined = concatChunks(this.snapChunks, this.snapLenTotal);
+      this.snapChunks = [];
+      this.snapLenTotal = 0;
+      this.phase = 'streaming';
+      this.demuxer?.push(joined);
+      return;
+    }
+    if (this.snapLenTotal < 10) {
+      return;
+    }
+
     const joined = concatChunks(this.snapChunks, this.snapLenTotal);
     const res = this.opts.wasm.scan(joined);
 
@@ -182,7 +252,14 @@ export class RexTerminalDataStream {
       if (trailing.length > 0) {
         this.postSnapQueue.push(trailing);
       }
-      void this.hydrateInitialScreen();
+      void this.hydrateInitialScreen(this.hydrationGen);
+      return;
+    }
+
+    if (res.status === 'error') {
+      // Corrupted GHOSTSNP snapshot: discard binary bytes and hydrate screen via format(vt)
+      this.phase = 'hydrating';
+      void this.hydrateInitialScreen(this.hydrationGen);
       return;
     }
 
@@ -191,15 +268,17 @@ export class RexTerminalDataStream {
     this.demuxer?.push(joined);
   }
 
-  private async hydrateInitialScreen(): Promise<void> {
+  private async hydrateInitialScreen(gen: number): Promise<void> {
     try {
       const initialVt = await this.opts.fetchInitialVt();
-      if (this.stopped) return;
+      if (this.stopped || gen !== this.hydrationGen) return;
       if (initialVt.length > 0) {
         this.opts.onVtData(new TextEncoder().encode(initialVt));
       }
+    } catch {
+      // Fallback gracefully to queued live stream if format(vt) fails
     } finally {
-      if (!this.stopped) {
+      if (!this.stopped && gen === this.hydrationGen) {
         for (const q of this.postSnapQueue) {
           this.demuxer?.push(q);
         }
