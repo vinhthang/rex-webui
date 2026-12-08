@@ -130,6 +130,22 @@ func (m *Manager) PooledClientCount() int {
 	return len(m.sshClients)
 }
 
+func (m *Manager) ValidateHosts(hosts []config.HostSpec) error {
+	for _, hs := range hosts {
+		u, err := url.Parse(hs.Endpoint)
+		if err != nil {
+			return fmt.Errorf("host %q endpoint: %w", hs.ID, err)
+		}
+		if u.Scheme == "ssh-exec" {
+			if _, lookErr := exec.LookPath(m.opts.SSHBinary); lookErr != nil {
+				return fmt.Errorf("host %q uses ssh-exec:// which requires %q in PATH (use ssh:// in distroless containers): %w", hs.ID, m.opts.SSHBinary, lookErr)
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
 func (m *Manager) Close() {
 	m.mu.Lock()
 	entries := make([]*pooledClient, 0, len(m.sshClients))

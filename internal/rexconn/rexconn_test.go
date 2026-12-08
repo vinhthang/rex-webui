@@ -737,6 +737,33 @@ func TestNativeSSHQuotesRexBinAndRequiresUsername(t *testing.T) {
 	_ = c.Close()
 }
 
+func TestManagerValidateHostsRejectsMissingSSHBinaryForSSHExec(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"), goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"))
+
+	mgr, err := rexconn.NewManagerWithOptions(config.AuthSSHConfig{}, rexconn.Options{
+		SSHBinary: "/nonexistent/rex-missing-ssh",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// ssh:// and unix:// hosts do not require local ssh binary
+	if err := mgr.ValidateHosts([]config.HostSpec{
+		{ID: "native", Endpoint: "ssh://opc@127.0.0.1:22"},
+		{ID: "local", Endpoint: "unix:///tmp/rex.sock"},
+	}); err != nil {
+		t.Fatalf("unexpected error for non-ssh-exec hosts: %v", err)
+	}
+
+	// ssh-exec:// host MUST fail fast if ssh binary is missing
+	if err := mgr.ValidateHosts([]config.HostSpec{
+		{ID: "exec1", Endpoint: "ssh-exec://arm10"},
+	}); err == nil || !strings.Contains(err.Error(), "ssh-exec") {
+		t.Fatalf("expected ssh-exec missing ssh binary error, got %v", err)
+	}
+}
+
 func TestManagerConfigInputsUnixDialAndDefaults(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"), goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"))
 
