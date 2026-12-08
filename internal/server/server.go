@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/vinhthang/rex-webui/internal/auth"
 	"github.com/vinhthang/rex-webui/internal/config"
@@ -19,29 +20,62 @@ import (
 
 type DialFunc func(ctx context.Context, host config.HostSpec) (net.Conn, error)
 
+type Options struct {
+	SSEHeartbeat time.Duration
+}
+
 type Server struct {
-	cfg    config.Config
-	guard  *auth.Guard
-	hub    *hub.Hub
-	dial   DialFunc
-	static fs.FS
-	hosts  map[string]config.HostSpec
+	cfg          config.Config
+	guard        *auth.Guard
+	hub          *hub.Hub
+	dial         DialFunc
+	static       fs.FS
+	hosts        map[string]config.HostSpec
+	sseHeartbeat time.Duration
 }
 
 func New(cfg config.Config, guard *auth.Guard, h *hub.Hub, dial DialFunc, staticFS fs.FS) *Server {
+	return NewWithOptions(cfg, guard, h, dial, staticFS, Options{})
+}
+
+func NewWithOptions(cfg config.Config, guard *auth.Guard, h *hub.Hub, dial DialFunc, staticFS fs.FS, opts Options) *Server {
 	_ = mime.AddExtensionType(".wasm", "application/wasm")
+	if opts.SSEHeartbeat <= 0 {
+		opts.SSEHeartbeat = 20 * time.Second
+	}
 	byID := make(map[string]config.HostSpec, len(cfg.Hosts))
 	for _, hs := range cfg.Hosts {
 		byID[hs.ID] = hs
 	}
 	return &Server{
-		cfg:    cfg,
-		guard:  guard,
-		hub:    h,
-		dial:   dial,
-		static: staticFS,
-		hosts:  byID,
+		cfg:          cfg,
+		guard:        guard,
+		hub:          h,
+		dial:         dial,
+		static:       staticFS,
+		hosts:        byID,
+		sseHeartbeat: opts.SSEHeartbeat,
 	}
+}
+
+const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", contentSecurityPolicy)
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) MetricsHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
+	return withSecurityHeaders(mux)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -55,10 +89,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/hosts/{hostId}/data", s.handleDataWS)
 	mux.HandleFunc("/", s.handleStatic)
 
+	var handler http.Handler = mux
 	if s.guard != nil {
-		return s.guard.Wrap(mux)
+		handler = s.guard.Wrap(mux)
 	}
-	return mux
+	return withSecurityHeaders(handler)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -116,10 +151,16 @@ func (s *Server) handleFleetSSE(w http.ResponseWriter, r *http.Request) {
 	ch, unsub := s.hub.Subscribe()
 	defer unsub()
 
+	ticker := time.NewTicker(s.sseHeartbeat)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-ticker.C:
+			_, _ = fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
 		case snap, ok := <-ch:
 			if !ok {
 				return

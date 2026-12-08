@@ -35,6 +35,7 @@ func (m *multiHostFlag) Set(v string) error {
 func main() {
 	devLocalFlag := flag.Bool("dev-local", false, "run on loopback without upstream SSO headers")
 	listenFlag := flag.String("listen", "", "listen address (default 0.0.0.0:8767 or 127.0.0.1:8767 with --dev-local)")
+	metricsListenFlag := flag.String("metrics-listen", "", "optional internal listen address for unauthenticated /metrics and /api/health")
 	var hostFlags multiHostFlag
 	flag.Var(&hostFlags, "host", "Rex host endpoint id=ssh://...|ssh-exec://...|unix://... (repeatable)")
 	flag.Parse()
@@ -47,9 +48,10 @@ func main() {
 	})
 
 	cfg, err := config.FromEnv(&config.CLIOverrides{
-		Listen:   *listenFlag,
-		DevLocal: devPtr,
-		Hosts:    hostFlags,
+		Listen:        *listenFlag,
+		MetricsListen: *metricsListenFlag,
+		DevLocal:      devPtr,
+		Hosts:         hostFlags,
 	})
 	if err != nil {
 		log.Fatalf("config error: %v", err)
@@ -73,7 +75,6 @@ func main() {
 		AllowedOrigins: allowedOrigins,
 		PublicPaths: map[string]bool{
 			"/api/health": true,
-			"/metrics":    true,
 		},
 	})
 
@@ -95,6 +96,21 @@ func main() {
 
 	go fleetHub.Run(ctx)
 
+	var metricsSrv *http.Server
+	if cfg.MetricsListenAddr != "" {
+		metricsSrv = &http.Server{
+			Addr:              cfg.MetricsListenAddr,
+			Handler:           srv.MetricsHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		go func() {
+			log.Printf("rex-webui metrics listening on %s", cfg.MetricsListenAddr)
+			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("metrics listen failed: %v", err)
+			}
+		}()
+	}
+
 	go func() {
 		log.Printf("rex-webui listening on %s (dev_local=%v, hosts=%d)", cfg.ListenAddr, cfg.DevLocal, len(cfg.Hosts))
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -105,6 +121,11 @@ func main() {
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if metricsSrv != nil {
+		if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
+			fmt.Fprintf(os.Stderr, "metrics shutdown error: %v\n", err)
+		}
+	}
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		fmt.Fprintf(os.Stderr, "shutdown error: %v\n", err)
 	}
