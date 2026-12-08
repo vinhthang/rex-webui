@@ -29,13 +29,19 @@ type Options struct {
 	KeepaliveTimeout  time.Duration
 }
 
+type pooledClient struct {
+	client *ssh.Client
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 type Manager struct {
 	authSSH    config.AuthSSHConfig
 	opts       Options
 	signer     ssh.Signer
 	hostKeyCB  ssh.HostKeyCallback
 	mu         sync.Mutex
-	sshClients map[string]*ssh.Client
+	sshClients map[string]*pooledClient
 }
 
 func NewManager(authSSH config.AuthSSHConfig) (*Manager, error) {
@@ -58,7 +64,7 @@ func NewManagerWithOptions(authSSH config.AuthSSHConfig, opts Options) (*Manager
 	m := &Manager{
 		authSSH:    authSSH,
 		opts:       opts,
-		sshClients: make(map[string]*ssh.Client),
+		sshClients: make(map[string]*pooledClient),
 	}
 	var err error
 	if authSSH.PrivateKeyPEM != "" {
@@ -102,12 +108,24 @@ func NewManagerWithOptions(authSSH config.AuthSSHConfig, opts Options) (*Manager
 	return m, nil
 }
 
-func (m *Manager) Close() {
+func (m *Manager) PooledClientCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for id, c := range m.sshClients {
-		_ = c.Close()
+	return len(m.sshClients)
+}
+
+func (m *Manager) Close() {
+	m.mu.Lock()
+	entries := make([]*pooledClient, 0, len(m.sshClients))
+	for id, entry := range m.sshClients {
+		entries = append(entries, entry)
 		delete(m.sshClients, id)
+	}
+	m.mu.Unlock()
+	for _, entry := range entries {
+		entry.cancel()
+		_ = entry.client.Close()
+		<-entry.done
 	}
 }
 
@@ -217,7 +235,7 @@ func (m *Manager) getOrConnectSSH(ctx context.Context, hostID, addr, username st
 	existing := m.sshClients[hostID]
 	m.mu.Unlock()
 	if existing != nil {
-		return existing, nil
+		return existing.client, nil
 	}
 
 	cfg := &ssh.ClientConfig{
@@ -264,11 +282,63 @@ func (m *Manager) getOrConnectSSH(ctx context.Context, hostID, addr, username st
 	if prev := m.sshClients[hostID]; prev != nil {
 		m.mu.Unlock()
 		_ = client.Close()
-		return prev, nil
+		return prev.client, nil
 	}
-	m.sshClients[hostID] = client
+	pCtx, pCancel := context.WithCancel(context.Background())
+	entry := &pooledClient{
+		client: client,
+		cancel: pCancel,
+		done:   make(chan struct{}),
+	}
+	m.sshClients[hostID] = entry
 	m.mu.Unlock()
+	go m.keepaliveLoop(pCtx, hostID, entry)
 	return client, nil
+}
+
+func (m *Manager) keepaliveLoop(ctx context.Context, hostID string, entry *pooledClient) {
+	defer close(entry.done)
+	ticker := time.NewTicker(m.opts.KeepaliveInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			kaCh := make(chan error, 1)
+			go func() {
+				_, _, err := entry.client.SendRequest("keepalive@openssh.com", true, nil)
+				kaCh <- err
+			}()
+			kaTimer := time.NewTimer(m.opts.KeepaliveTimeout)
+			select {
+			case err := <-kaCh:
+				kaTimer.Stop()
+				if err != nil {
+					m.evictEntry(hostID, entry)
+					return
+				}
+			case <-kaTimer.C:
+				m.evictEntry(hostID, entry)
+				<-kaCh
+				return
+			case <-ctx.Done():
+				kaTimer.Stop()
+				<-kaCh
+				return
+			}
+		}
+	}
+}
+
+func (m *Manager) evictEntry(hostID string, entry *pooledClient) {
+	m.mu.Lock()
+	if m.sshClients[hostID] == entry {
+		delete(m.sshClients, hostID)
+	}
+	m.mu.Unlock()
+	entry.cancel()
+	_ = entry.client.Close()
 }
 
 func (m *Manager) openSession(ctx context.Context, hostID string, client *ssh.Client) (*ssh.Session, error) {
@@ -307,11 +377,18 @@ func (m *Manager) openSession(ctx context.Context, hostID string, client *ssh.Cl
 
 func (m *Manager) dropSSHClient(hostID string, client *ssh.Client) {
 	m.mu.Lock()
-	if m.sshClients[hostID] == client {
+	entry := m.sshClients[hostID]
+	var waitDone chan struct{}
+	if entry != nil && entry.client == client {
 		delete(m.sshClients, hostID)
+		waitDone = entry.done
+		entry.cancel()
 	}
 	m.mu.Unlock()
 	_ = client.Close()
+	if waitDone != nil {
+		<-waitDone
+	}
 }
 
 func dialSSHExec(ctx context.Context, alias, rexBin string) (net.Conn, error) {

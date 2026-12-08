@@ -472,3 +472,165 @@ func TestSSHNewSessionTimesOutAndEvictsPooledClient(t *testing.T) {
 		t.Fatal("Dial hung past 1.5s when SSH NewSession stalled")
 	}
 }
+
+func TestSSHKeepaliveDropsUnresponsivePooledClient(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"), goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"))
+
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPub, err := ssh.NewPublicKey(clientPriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBlock, err := ssh.MarshalPrivateKey(clientPriv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "id_ed25519")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	khPath := filepath.Join(dir, "known_hosts")
+	line := fmt.Sprintf("%s %s", ln.Addr().String(), string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())))
+	if err := os.WriteFile(khPath, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if string(key.Marshal()) == string(clientPub.Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, fmt.Errorf("unauthorized")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	var stall atomic.Bool
+	var connCount atomic.Int32
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		_ = ln.Close()
+		wg.Wait()
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connCount.Add(1)
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				sconn, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sconn.Close()
+
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for req := range reqs {
+						if stall.Load() {
+							// Simulate blackholed server: block without replying until ctx done
+							<-ctx.Done()
+							return
+						}
+						if req.WantReply {
+							_ = req.Reply(true, nil)
+						}
+					}
+				}()
+
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case newChan, ok := <-chans:
+						if !ok {
+							return
+						}
+						ch, chReqs, err := newChan.Accept()
+						if err != nil {
+							continue
+						}
+						go func(channel ssh.Channel, in <-chan *ssh.Request) {
+							defer channel.Close()
+							for req := range in {
+								if req.Type == "exec" {
+									_ = req.Reply(true, nil)
+									return
+								}
+							}
+						}(ch, chReqs)
+					}
+				}
+			}(c)
+		}
+	}()
+
+	mgr, err := rexconn.NewManagerWithOptions(config.AuthSSHConfig{
+		PrivateKeyPath: keyPath,
+		KnownHostsPath: khPath,
+	}, rexconn.Options{
+		HandshakeTimeout:  500 * time.Millisecond,
+		SessionTimeout:    500 * time.Millisecond,
+		KeepaliveInterval: 60 * time.Millisecond,
+		KeepaliveTimeout:  60 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	host := config.HostSpec{ID: "ka-host", Endpoint: "ssh://opc@" + ln.Addr().String(), RexBin: "/usr/bin/rex"}
+	c1, err := mgr.Dial(context.Background(), host)
+	if err != nil {
+		t.Fatalf("initial Dial: %v", err)
+	}
+	_ = c1.Close()
+
+	stall.Store(true)
+	// Wait for keepalive to detect the stalled server and evict pooled client
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) && mgr.PooledClientCount() > 0 {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := mgr.PooledClientCount(); got != 0 {
+		t.Fatalf("expected keepalive to drop unresponsive pooled client, still have %d", got)
+	}
+
+	stall.Store(false)
+	c2, err := mgr.Dial(context.Background(), host)
+	if err != nil {
+		t.Fatalf("reconnect Dial after keepalive eviction: %v", err)
+	}
+	_ = c2.Close()
+	if got := connCount.Load(); got != 2 {
+		t.Fatalf("expected 2 SSH connections after keepalive eviction, got %d", got)
+	}
+}
