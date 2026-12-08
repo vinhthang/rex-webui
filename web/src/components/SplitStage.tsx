@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import type { RexControlClient } from '../protocol/controlClient';
 import type { OwnershipMode } from '../protocol/ownership';
 import type { SnapshotWasmCodec } from '../protocol/snapshotWasm';
@@ -42,6 +42,13 @@ function lastBlockId(node: LayoutNode | null | undefined): string | null {
   return null;
 }
 
+function subtreeHasBlock(node: LayoutNode | null | undefined, targetId: string): boolean {
+  if (!node) return false;
+  if (node.block_id) return node.block_id === targetId;
+  if (node.split) return subtreeHasBlock(node.split.before, targetId) || subtreeHasBlock(node.split.after, targetId);
+  return false;
+}
+
 function LayoutTree({
   node,
   layer,
@@ -55,6 +62,13 @@ function LayoutTree({
   anchorTiledBlockId: string | null;
 } & SplitStageProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
   const {
     hostId,
     sessionId,
@@ -78,11 +92,14 @@ function LayoutTree({
     const bid = node.block_id;
     const blk = layer.blocks?.find((b) => b.block_id === bid);
     const zoomedId = windowView.zoomed_block_id || windowView.tiled_zoomed_block_id;
-    const isHiddenByZoom = Boolean(zoomedId && zoomedId !== bid && layer.kind === 'tiled');
-    if (isHiddenByZoom) return null;
+    const layerHasZoom = Boolean(zoomedId && layer.blocks?.some((b) => b.block_id === zoomedId));
+    const hiddenByZoom = layerHasZoom && zoomedId !== bid;
 
     return (
-      <div className="layout-leaf" style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
+      <div
+        className="layout-leaf"
+        style={{ flex: 1, minWidth: 0, minHeight: 0, display: hiddenByZoom ? 'none' : undefined }}
+      >
         <TerminalPane
           key={`${hostId}-${sessionId}-${bid}`}
           hostId={hostId}
@@ -116,6 +133,10 @@ function LayoutTree({
   if (!node.split) return null;
   const { direction, ratio, before, after } = node.split;
   const isHoriz = direction === 'horizontal';
+  const zoomedId = windowView.zoomed_block_id || windowView.tiled_zoomed_block_id;
+  const layerHasZoom = Boolean(zoomedId && layer.blocks?.some((b) => b.block_id === zoomedId));
+  const beforeHasZoom = Boolean(layerHasZoom && zoomedId && subtreeHasBlock(before, zoomedId));
+  const afterHasZoom = Boolean(layerHasZoom && zoomedId && subtreeHasBlock(after, zoomedId));
 
   const startDrag = (e: React.PointerEvent) => {
     e.preventDefault();
@@ -126,19 +147,42 @@ function LayoutTree({
     const afterId = firstBlockId(after);
     if (!beforeId || !afterId) return;
 
+    dragCleanupRef.current?.();
+    let dragRaf: number | null = null;
+    let pendingRatio: number | null = null;
+
     const onMove = (mv: PointerEvent) => {
       const next = isHoriz
         ? (mv.clientX - rect.left) / Math.max(1, rect.width)
         : (mv.clientY - rect.top) / Math.max(1, rect.height);
-      const clamped = Math.min(0.85, Math.max(0.15, next));
-      onResizeSplit(direction, beforeId, afterId, clamped);
+      pendingRatio = Math.min(0.85, Math.max(0.15, next));
+      if (dragRaf === null) {
+        dragRaf = requestAnimationFrame(() => {
+          dragRaf = null;
+          if (pendingRatio !== null) {
+            const r = pendingRatio;
+            pendingRatio = null;
+            onResizeSplit(direction, beforeId, afterId, r);
+          }
+        });
+      }
     };
-    const onUp = () => {
+    const cleanup = () => {
+      if (dragRaf !== null) {
+        cancelAnimationFrame(dragRaf);
+        dragRaf = null;
+      }
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      if (dragCleanupRef.current === cleanup) {
+        dragCleanupRef.current = null;
+      }
     };
+    dragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
   };
 
   return (
@@ -147,7 +191,14 @@ function LayoutTree({
       className={`split-container ${isHoriz ? 'split-h' : 'split-v'}`}
       style={{ display: 'flex', flexDirection: isHoriz ? 'row' : 'column', flex: 1, minWidth: 0, minHeight: 0 }}
     >
-      <div style={{ flex: ratio, display: 'flex', minWidth: 0, minHeight: 0 }}>
+      <div
+        style={{
+          flex: layerHasZoom ? (beforeHasZoom ? 1 : 0) : ratio,
+          display: !layerHasZoom || beforeHasZoom ? 'flex' : 'none',
+          minWidth: 0,
+          minHeight: 0,
+        }}
+      >
         <LayoutTree
           {...stageProps}
           node={before}
@@ -158,11 +209,19 @@ function LayoutTree({
       </div>
       <div
         className={`split-divider ${isHoriz ? 'div-h' : 'div-v'}`}
+        style={layerHasZoom ? { display: 'none' } : undefined}
         onPointerDown={startDrag}
         role="separator"
         aria-orientation={isHoriz ? 'vertical' : 'horizontal'}
       />
-      <div style={{ flex: 1 - ratio, display: 'flex', minWidth: 0, minHeight: 0 }}>
+      <div
+        style={{
+          flex: layerHasZoom ? (afterHasZoom ? 1 : 0) : 1 - ratio,
+          display: !layerHasZoom || afterHasZoom ? 'flex' : 'none',
+          minWidth: 0,
+          minHeight: 0,
+        }}
+      >
         <LayoutTree
           {...stageProps}
           node={after}
@@ -179,7 +238,6 @@ export function SplitStage(props: SplitStageProps) {
   const layers = props.windowView.layers ?? [];
   const tiled = layers.find((l) => l.kind === 'tiled') ?? layers[0];
   const floating = layers.filter((l) => l.kind === 'floating' && l.state !== 'minimized');
-  const zoomedId = props.windowView.zoomed_block_id || props.windowView.tiled_zoomed_block_id;
 
   let visibleBlockCount = 0;
   const visibleBlocks: Array<{ blockId: string; label?: string; layerKind: 'tiled' | 'floating' }> = [];
@@ -232,35 +290,6 @@ export function SplitStage(props: SplitStageProps) {
 
   const renderLayerContent = (layer: LayerView) => {
     if (!layer.layout) return null;
-    if (zoomedId && layer.blocks?.some((b) => b.block_id === zoomedId)) {
-      const blk = layer.blocks.find((b) => b.block_id === zoomedId);
-      return (
-        <TerminalPane
-          hostId={props.hostId}
-          sessionId={props.sessionId}
-          blockId={zoomedId}
-          label={blk?.label}
-          focused={true}
-          ownershipMode={props.ownershipMode}
-          control={props.control}
-          wasm={props.wasm}
-          fontSize={props.fontSize}
-          metadata={props.paneMetaMap?.[zoomedId]}
-          canStash={canStash}
-          layerKind={layer.kind}
-          onFocus={() => props.onFocusBlock(zoomedId)}
-          onResizeFit={(cols, rows) => props.onResizeFit(zoomedId, cols, rows)}
-          onCloseBlock={() => props.onCloseBlock(zoomedId)}
-          onStashBlock={
-            props.onStashBlock ? () => props.onStashBlock!(zoomedId, layer.kind, layer.layer_id) : undefined
-          }
-          onZoomBlock={props.onZoomBlock ? () => props.onZoomBlock!(zoomedId) : undefined}
-          onRenameBlock={
-            props.onRenameBlock ? (nextLabel) => props.onRenameBlock!(zoomedId, nextLabel) : undefined
-          }
-        />
-      );
-    }
     return (
       <LayoutTree
         {...props}

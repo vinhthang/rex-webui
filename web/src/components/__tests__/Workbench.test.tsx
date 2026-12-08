@@ -866,4 +866,167 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       globalThis.cancelAnimationFrame = origCAF;
     }
   });
+
+  it('throttles split divider pointermove to animation frames and cleans up on pointercancel or unmount', () => {
+    const origRAF = globalThis.requestAnimationFrame;
+    const origCAF = globalThis.cancelAnimationFrame;
+    let nextId = 1;
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextId++;
+      rafQueue.set(id, cb);
+      return id;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      rafQueue.delete(id);
+    }) as typeof cancelAnimationFrame;
+
+    try {
+      const ctrl = makeMockControl();
+      const onResizeSplit = vi.fn();
+      const splitWin = {
+        window_id: 'win:1',
+        label: 'lab',
+        focused_block_id: 'block:1',
+        layers: [
+          {
+            layer_id: 'layer:t',
+            kind: 'tiled' as const,
+            bounds: [0, 0, 1, 1] as [number, number, number, number],
+            layout: {
+              rect: [0, 0, 1, 1] as [number, number, number, number],
+              split: {
+                direction: 'horizontal' as const,
+                ratio: 0.5,
+                before: { rect: [0, 0, 0.5, 1] as [number, number, number, number], block_id: 'block:1' },
+                after: { rect: [0.5, 0, 0.5, 1] as [number, number, number, number], block_id: 'block:2' },
+              },
+            },
+            blocks: [{ block_id: 'block:1' }, { block_id: 'block:2' }],
+          },
+        ],
+      };
+
+      const { unmount } = render(
+        <SplitStage
+          hostId="arm10"
+          sessionId="session:1"
+          windowView={splitWin}
+          ownershipMode="owner"
+          control={ctrl}
+          wasm={noopWasm}
+          onFocusBlock={vi.fn()}
+          onResizeFit={vi.fn()}
+          onResizeSplit={onResizeSplit}
+          onCloseBlock={vi.fn()}
+        />,
+      );
+
+      const sep = screen.getByRole('separator');
+      fireEvent.pointerDown(sep, { clientX: 500, clientY: 100 });
+      for (let i = 0; i < 5; i++) {
+        fireEvent(window, new MouseEvent('pointermove', { clientX: 400 + i * 10, clientY: 100 }));
+      }
+      for (const cb of Array.from(rafQueue.values())) {
+        rafQueue.clear();
+        cb(0);
+      }
+      expect(onResizeSplit).toHaveBeenCalledTimes(1);
+
+      // pointercancel must stop dragging
+      fireEvent(window, new Event('pointercancel'));
+      onResizeSplit.mockClear();
+      fireEvent(window, new MouseEvent('pointermove', { clientX: 300, clientY: 100 }));
+      for (const cb of Array.from(rafQueue.values())) cb(0);
+      expect(onResizeSplit).not.toHaveBeenCalled();
+
+      // unmount mid-drag must detach listeners and cancel pending rAF
+      fireEvent.pointerDown(sep, { clientX: 500, clientY: 100 });
+      fireEvent(window, new MouseEvent('pointermove', { clientX: 420, clientY: 100 }));
+      unmount();
+      fireEvent(window, new MouseEvent('pointermove', { clientX: 350, clientY: 100 }));
+      for (const cb of Array.from(rafQueue.values())) cb(0);
+      expect(onResizeSplit).not.toHaveBeenCalled();
+    } finally {
+      globalThis.requestAnimationFrame = origRAF;
+      globalThis.cancelAnimationFrame = origCAF;
+    }
+  });
+
+  it('preserves TerminalPane mount across zoom toggle without re-running dataConnect', () => {
+    const ctrl = makeMockControl();
+    const baseWin = {
+      window_id: 'win:1',
+      label: 'lab',
+      focused_block_id: 'block:1',
+      layers: [
+        {
+          layer_id: 'layer:t',
+          kind: 'tiled' as const,
+          bounds: [0, 0, 1, 1] as [number, number, number, number],
+          layout: {
+            rect: [0, 0, 1, 1] as [number, number, number, number],
+            split: {
+              direction: 'horizontal' as const,
+              ratio: 0.5,
+              before: { rect: [0, 0, 0.5, 1] as [number, number, number, number], block_id: 'block:1' },
+              after: { rect: [0.5, 0, 0.5, 1] as [number, number, number, number], block_id: 'block:2' },
+            },
+          },
+          blocks: [{ block_id: 'block:1' }, { block_id: 'block:2' }],
+        },
+      ],
+    };
+
+    const { rerender, unmount } = render(
+      <SplitStage
+        hostId="arm10"
+        sessionId="session:1"
+        windowView={baseWin}
+        ownershipMode="owner"
+        control={ctrl}
+        wasm={noopWasm}
+        onFocusBlock={vi.fn()}
+        onResizeFit={vi.fn()}
+        onResizeSplit={vi.fn()}
+        onCloseBlock={vi.fn()}
+      />,
+    );
+    expect(ctrl.dataConnect).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <SplitStage
+        hostId="arm10"
+        sessionId="session:1"
+        windowView={{ ...baseWin, zoomed_block_id: 'block:1' }}
+        ownershipMode="owner"
+        control={ctrl}
+        wasm={noopWasm}
+        onFocusBlock={vi.fn()}
+        onResizeFit={vi.fn()}
+        onResizeSplit={vi.fn()}
+        onCloseBlock={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('terminal-pane-block:1')).toBeVisible();
+    expect(screen.getByTestId('terminal-pane-block:2')).not.toBeVisible();
+    expect(ctrl.dataConnect).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <SplitStage
+        hostId="arm10"
+        sessionId="session:1"
+        windowView={baseWin}
+        ownershipMode="owner"
+        control={ctrl}
+        wasm={noopWasm}
+        onFocusBlock={vi.fn()}
+        onResizeFit={vi.fn()}
+        onResizeSplit={vi.fn()}
+        onCloseBlock={vi.fn()}
+      />,
+    );
+    expect(ctrl.dataConnect).toHaveBeenCalledTimes(2);
+    unmount();
+  });
 });
