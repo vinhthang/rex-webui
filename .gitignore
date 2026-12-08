@@ -1,7 +1,9 @@
 bin/
 web/node_modules/
 web/dist/
+web/public/ghostsnp.wasm
 cmd/rex-webui/static/assets/
 cmd/rex-webui/static/ghostsnp.wasm
+cmd/rex-webui/static/index.html
 *.log
 .DS_Store

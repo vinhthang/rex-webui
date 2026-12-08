@@ -4,8 +4,10 @@
   "version": "0.5.0",
   "type": "module",
   "scripts": {
+    "predev": "go run ../cmd/genwasm -out public/ghostsnp.wasm",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "pretest": "go run ../cmd/genwasm -out public/ghostsnp.wasm",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
