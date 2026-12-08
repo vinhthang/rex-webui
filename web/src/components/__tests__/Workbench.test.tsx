@@ -776,4 +776,94 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       globalThis.WebSocket = origWs;
     }
   });
+
+  it('uses latest onResizeFit via ref on ResizeObserver and cancels mount rAF on unmount', () => {
+    const origRO = globalThis.ResizeObserver;
+    const origRAF = globalThis.requestAnimationFrame;
+    const origCAF = globalThis.cancelAnimationFrame;
+
+    let roCallback: ResizeObserverCallback | null = null;
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) {
+        roCallback = cb;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+
+    let nextId = 1;
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextId++;
+      rafQueue.set(id, cb);
+      return id;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      rafQueue.delete(id);
+    }) as typeof cancelAnimationFrame;
+
+    try {
+      const ctrl = makeMockControl();
+      const fnEarly = vi.fn();
+      const { unmount: unmountEarly } = render(
+        <TerminalPane
+          hostId="arm10"
+          sessionId="session:1"
+          blockId="block:raf"
+          focused={true}
+          ownershipMode="owner"
+          control={ctrl}
+          wasm={noopWasm}
+          onFocus={vi.fn()}
+          onResizeFit={fnEarly}
+        />,
+      );
+      fnEarly.mockClear();
+      unmountEarly();
+      for (const cb of Array.from(rafQueue.values())) cb(0);
+      expect(fnEarly).not.toHaveBeenCalled();
+
+      rafQueue.clear();
+      const fn1 = vi.fn();
+      const fn2 = vi.fn();
+      const { rerender, unmount } = render(
+        <TerminalPane
+          hostId="arm10"
+          sessionId="session:1"
+          blockId="block:ro"
+          focused={true}
+          ownershipMode="owner"
+          control={ctrl}
+          wasm={noopWasm}
+          onFocus={vi.fn()}
+          onResizeFit={fn1}
+        />,
+      );
+      for (const cb of Array.from(rafQueue.values())) cb(0);
+      fn1.mockClear();
+
+      rerender(
+        <TerminalPane
+          hostId="arm10"
+          sessionId="session:1"
+          blockId="block:ro"
+          focused={true}
+          ownershipMode="owner"
+          control={ctrl}
+          wasm={noopWasm}
+          onFocus={vi.fn()}
+          onResizeFit={fn2}
+        />,
+      );
+      roCallback?.([], {} as ResizeObserver);
+      expect(fn2).toHaveBeenCalled();
+      expect(fn1).not.toHaveBeenCalled();
+      unmount();
+    } finally {
+      globalThis.ResizeObserver = origRO;
+      globalThis.requestAnimationFrame = origRAF;
+      globalThis.cancelAnimationFrame = origCAF;
+    }
+  });
 });

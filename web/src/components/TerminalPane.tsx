@@ -90,6 +90,7 @@ export function TerminalPane({
   const ownershipRef = useRef<OwnershipMode>(ownershipMode);
   const compactRef = useRef<boolean>(compactMobile);
   const rawModeRef = useRef<boolean>(mobileRawMode);
+  const onResizeFitRef = useRef(onResizeFit);
   const [dropActive, setDropActive] = useState(false);
   const [streamStatus, setStreamStatus] = useState<'connecting' | 'live' | 'exited'>('connecting');
   const [remoteDims, setRemoteDims] = useState<string>('');
@@ -103,6 +104,7 @@ export function TerminalPane({
   ownershipRef.current = ownershipMode;
   compactRef.current = compactMobile;
   rawModeRef.current = mobileRawMode;
+  onResizeFitRef.current = onResizeFit;
 
   useEffect(() => {
     setDraftLabel(label || '');
@@ -161,10 +163,10 @@ export function TerminalPane({
         return;
       }
       if (term.cols > 0 && term.rows > 0) {
-        onResizeFit(term.cols, term.rows);
+        onResizeFitRef.current(term.cols, term.rows);
       }
     };
-    requestAnimationFrame(notifyFit);
+    const fitRaf = requestAnimationFrame(notifyFit);
 
     const onDataDisp = term.onData((data) => {
       const cleaned = queryGuard.filterOnData(data);
@@ -268,6 +270,7 @@ export function TerminalPane({
 
     return () => {
       alive = false;
+      cancelAnimationFrame(fitRaf);
       el.removeEventListener('paste', onPasteCapture, true);
       ro.disconnect();
       onScrollDisp.dispose();
@@ -291,7 +294,7 @@ export function TerminalPane({
       if (ownershipRef.current === 'owner' && fitRef.current) {
         try {
           fitRef.current.fit();
-          onResizeFit(term.cols, term.rows);
+          onResizeFitRef.current(term.cols, term.rows);
         } catch {
           // Ignore transient fit failure during unmount
         }
@@ -303,7 +306,7 @@ export function TerminalPane({
     if (ownershipMode === 'owner' && fitRef.current && termRef.current) {
       try {
         fitRef.current.fit();
-        onResizeFit(termRef.current.cols, termRef.current.rows);
+        onResizeFitRef.current(termRef.current.cols, termRef.current.rows);
       } catch {
         // Ignore transient unmounted size
       }
@@ -323,7 +326,7 @@ export function TerminalPane({
         f.fit();
         t.scrollToBottom();
         if (t.cols > 0 && t.rows > 0) {
-          onResizeFit(t.cols, t.rows);
+          onResizeFitRef.current(t.cols, t.rows);
         }
       } catch {
         // Ignore transient resize failure
