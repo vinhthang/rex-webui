@@ -9,7 +9,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -30,17 +29,22 @@ jobs:
       - run: npm install -g pnpm@10
       - run: pnpm --dir web install --frozen-lockfile
       - run: go run ./cmd/genwasm -out web/public/ghostsnp.wasm
+      - run: pnpm --dir web typecheck
       - run: pnpm --dir web test
       - run: pnpm --dir web build
       - run: |
           mkdir -p cmd/rex-webui/static
           cp -R web/dist/* cmd/rex-webui/static/
+      - run: go vet ./...
       - run: go test -race ./...
 
   docker-publish:
     timeout-minutes: 20
     needs: test-and-lint
     if: github.event_name == 'push'
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     outputs:
       digest: ${{ steps.build.outputs.digest }}
