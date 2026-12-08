@@ -242,11 +242,39 @@ export function App() {
     };
   }, []);
 
+  const runControlAction = useCallback(async (label: string, fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+    } catch (err) {
+      setErrorBanner(`${label}: ${(err as Error).message}`);
+    }
+  }, []);
+
   const refreshView = useCallback(async (sid: string) => {
     const ctrl = controlRef.current;
     if (!ctrl) return;
-    const view = await ctrl.getView(sid);
-    setSessionView(view);
+    try {
+      const view = await ctrl.getView(sid);
+      setSessionView(view);
+      const liveBlocks = new Set<string>();
+      for (const w of view.windows ?? []) {
+        for (const bid of collectBlockIds(w)) liveBlocks.add(bid);
+      }
+      for (const bid of Object.keys(paneSizesRef.current)) {
+        if (!liveBlocks.has(bid)) delete paneSizesRef.current[bid];
+      }
+      setPaneMetaByBlock((prev) => {
+        let changed = false;
+        const next: Record<string, PaneMetadata> = {};
+        for (const [bid, meta] of Object.entries(prev)) {
+          if (liveBlocks.has(bid)) next[bid] = meta;
+          else changed = true;
+        }
+        return changed ? next : prev;
+      });
+    } catch (err) {
+      setErrorBanner(`Refresh view: ${(err as Error).message}`);
+    }
   }, []);
 
   const switchSession = useCallback(async (sid: string, targetBlockId?: string) => {
@@ -357,9 +385,43 @@ export function App() {
             return [...prev, payload.session];
           });
         } else if (evType === 'session_destroyed' && payload?.session_id) {
-          setSessions((prev) => prev.filter((s) => s.session_id !== payload.session_id));
+          const destroyedSid = String(payload.session_id);
+          setSessions((prev) => prev.filter((s) => s.session_id !== destroyedSid));
+          setLocalAttention((prev) => {
+            let changed = false;
+            const next: Record<string, AttentionItem> = {};
+            for (const [k, item] of Object.entries(prev)) {
+              if (item.session_id !== destroyedSid) next[k] = item;
+              else changed = true;
+            }
+            return changed ? next : prev;
+          });
         } else if (evType === 'session_event' && payload?.session_id) {
           const evName = payload.event?.type;
+          if (evName === 'block_closed') {
+            const closedBid = String(payload.event?.payload?.block_id || '');
+            if (closedBid) {
+              delete paneSizesRef.current[closedBid];
+              setPaneMetaByBlock((prev) => {
+                if (!(closedBid in prev)) return prev;
+                const next = { ...prev };
+                delete next[closedBid];
+                return next;
+              });
+              setLocalAttention((prev) => {
+                let changed = false;
+                const next: Record<string, AttentionItem> = {};
+                for (const [k, item] of Object.entries(prev)) {
+                  if (item.block_id !== closedBid || item.host_id !== selectedHostId) {
+                    next[k] = item;
+                  } else {
+                    changed = true;
+                  }
+                }
+                return changed ? next : prev;
+              });
+            }
+          }
           if (
             evName === 'session_view_changed' ||
             evName === 'active_window_changed' ||
@@ -368,12 +430,9 @@ export function App() {
             evName === 'block_created' ||
             evName === 'block_closed'
           ) {
-            setActiveSessionId((curSid) => {
-              if (curSid && curSid === payload.session_id) {
-                void refreshView(curSid);
-              }
-              return curSid;
-            });
+            if (activeSessionIdRef.current && activeSessionIdRef.current === payload.session_id) {
+              void refreshView(activeSessionIdRef.current);
+            }
           } else if (evName === 'block_event' && payload.event?.payload) {
             const be = payload.event.payload;
             const bid = String(be.block_id || '');
@@ -650,10 +709,12 @@ export function App() {
   const handleCreateMobileSession = async (hostId: string, label?: string) => {
     navigateMobileTerminal();
     if (hostId === selectedHostId && controlRef.current) {
-      const res = await controlRef.current.createSession(label);
-      const list = await controlRef.current.listSessions();
-      setSessions(list.sessions ?? []);
-      await switchSession(res.session_id);
+      await runControlAction('Create session', async () => {
+        const res = await controlRef.current!.createSession(label);
+        const list = await controlRef.current!.listSessions();
+        setSessions(list.sessions ?? []);
+        await switchSession(res.session_id);
+      });
     } else {
       pendingJumpRef.current = { hostId, sessionId: '__create__', blockId: label };
       setSelectedHostId(hostId);
@@ -663,42 +724,52 @@ export function App() {
   const handleCreateSession = async () => {
     const ctrl = controlRef.current;
     if (!ctrl) return;
-    const label = newSessionName.trim() || undefined;
-    const res = await ctrl.createSession(label);
-    setNewSessionName('');
-    setShowNewSessionInput(false);
-    const list = await ctrl.listSessions();
-    setSessions(list.sessions ?? []);
-    await switchSession(res.session_id);
+    await runControlAction('Create session', async () => {
+      const label = newSessionName.trim() || undefined;
+      const res = await ctrl.createSession(label);
+      setNewSessionName('');
+      setShowNewSessionInput(false);
+      const list = await ctrl.listSessions();
+      setSessions(list.sessions ?? []);
+      await switchSession(res.session_id);
+    });
   };
 
   const handleSplit = async (direction: 'horizontal' | 'vertical') => {
     const ctrl = controlRef.current;
     if (!ctrl || !activeSessionId || !focusedBlockId) return;
-    await ctrl.newSplit(activeSessionId, focusedBlockId, direction, 'after');
-    await refreshView(activeSessionId);
+    await runControlAction('Split pane', async () => {
+      await ctrl.newSplit(activeSessionId, focusedBlockId, direction, 'after');
+      await refreshView(activeSessionId);
+    });
   };
 
   const handleNewLayer = async () => {
     const ctrl = controlRef.current;
     if (!ctrl || !activeSessionId) return;
-    await ctrl.newLayer(activeSessionId);
-    await refreshView(activeSessionId);
+    await runControlAction('New floating layer', async () => {
+      await ctrl.newLayer(activeSessionId);
+      await refreshView(activeSessionId);
+    });
   };
 
   const handleNewWindow = async () => {
     const ctrl = controlRef.current;
     if (!ctrl || !activeSessionId) return;
-    await ctrl.newWindow(activeSessionId);
-    await refreshView(activeSessionId);
+    await runControlAction('New window', async () => {
+      await ctrl.newWindow(activeSessionId);
+      await refreshView(activeSessionId);
+    });
   };
 
   const handleZoom = async (targetBlockId?: string) => {
     const ctrl = controlRef.current;
     const bid = targetBlockId ?? focusedBlockId;
     if (!ctrl || !activeSessionId || !bid) return;
-    await ctrl.zoomBlock(activeSessionId, bid);
-    await refreshView(activeSessionId);
+    await runControlAction('Zoom pane', async () => {
+      await ctrl.zoomBlock(activeSessionId, bid);
+      await refreshView(activeSessionId);
+    });
   };
 
   const handleStashBlock = async (blockId: string, layerKind: 'tiled' | 'floating', layerId: string) => {
@@ -722,8 +793,10 @@ export function App() {
   const handleDockBlock = async (blockId: string, anchorBlockId: string) => {
     const ctrl = controlRef.current;
     if (!ctrl || !activeSessionId) return;
-    await ctrl.moveBlock(activeSessionId, blockId, anchorBlockId, 'horizontal', 'after');
-    await refreshView(activeSessionId);
+    await runControlAction('Dock pane', async () => {
+      await ctrl.moveBlock(activeSessionId, blockId, anchorBlockId, 'horizontal', 'after');
+      await refreshView(activeSessionId);
+    });
   };
 
   const handleUndoClose = async () => {
@@ -770,14 +843,22 @@ export function App() {
     if (!ctrl || !activeSessionId || activeBlockIds.length < 2 || !focusedBlockId) return;
     const idx = activeBlockIds.indexOf(focusedBlockId);
     const next = activeBlockIds[(idx + 1) % activeBlockIds.length];
-    void ctrl.focusBlock(activeSessionId, next).then(() => refreshView(activeSessionId));
+    void runControlAction('Focus pane', async () => {
+      await ctrl.focusBlock(activeSessionId, next);
+      await refreshView(activeSessionId);
+    });
   };
 
   const commitWindowRename = (windowId: string, prevLabel: string) => {
     setEditingWindowId(null);
     const trimmed = draftWindowLabel.trim();
     if (trimmed && trimmed !== prevLabel && controlRef.current && activeSessionId) {
-      void controlRef.current.setWindowLabel(activeSessionId, windowId, trimmed).then(() => refreshView(activeSessionId));
+      const ctrl = controlRef.current;
+      const sid = activeSessionId;
+      void runControlAction('Rename window', async () => {
+        await ctrl.setWindowLabel(sid, windowId, trimmed);
+        await refreshView(sid);
+      });
     }
   };
 
@@ -954,17 +1035,24 @@ export function App() {
               mobileRawMode={mobileRawMode}
               externalSearchSignal={mobileSearchSignal}
               onFocusBlock={(bid) => {
-                if (controlRef.current && activeSessionId) {
-                  void controlRef.current.focusBlock(activeSessionId, bid).then(() => refreshView(activeSessionId));
+                if (controlClient && activeSessionId) {
+                  void runControlAction('Focus pane', async () => {
+                    await controlClient.focusBlock(activeSessionId, bid);
+                    await refreshView(activeSessionId);
+                  });
                 }
               }}
               onResizeFit={handleResizeFit}
               onResizeSplit={() => {}}
               onCloseBlock={(bid) => {
-                if (controlRef.current && activeSessionId) {
-                  void controlRef.current.closeBlock(activeSessionId, bid).then(() => refreshView(activeSessionId));
+                if (controlClient && activeSessionId) {
+                  void runControlAction('Close pane', async () => {
+                    await controlClient.closeBlock(activeSessionId, bid);
+                    await refreshView(activeSessionId);
+                  });
                 }
               }}
+              onError={setErrorBanner}
             />
           ) : (
             <div className="empty-stage">
@@ -1389,31 +1477,41 @@ export function App() {
               fontSize={fontSize}
               paneMetaMap={paneMetaByBlock}
               onFocusBlock={(bid) => {
-                if (controlRef.current && activeSessionId) {
-                  void controlRef.current.focusBlock(activeSessionId, bid).then(() => refreshView(activeSessionId));
+                if (controlClient && activeSessionId) {
+                  void runControlAction('Focus pane', async () => {
+                    await controlClient.focusBlock(activeSessionId, bid);
+                    await refreshView(activeSessionId);
+                  });
                 }
               }}
               onResizeFit={handleResizeFit}
               onResizeSplit={(dir, beforeId, afterId, ratio) => {
-                if (controlRef.current && activeSessionId) {
-                  void controlRef.current.resizePane(activeSessionId, dir, beforeId, afterId, ratio);
+                if (controlClient && activeSessionId) {
+                  void runControlAction('Resize split', () =>
+                    controlClient.resizePane(activeSessionId, dir, beforeId, afterId, ratio),
+                  );
                 }
               }}
               onCloseBlock={(bid) => {
-                if (controlRef.current && activeSessionId) {
-                  void controlRef.current.closeBlock(activeSessionId, bid).then(() => refreshView(activeSessionId));
+                if (controlClient && activeSessionId) {
+                  void runControlAction('Close pane', async () => {
+                    await controlClient.closeBlock(activeSessionId, bid);
+                    await refreshView(activeSessionId);
+                  });
                 }
               }}
               onStashBlock={(bid, kind, lid) => void handleStashBlock(bid, kind, lid)}
               onDockBlock={(bid, anchorId) => void handleDockBlock(bid, anchorId)}
               onZoomBlock={(bid) => void handleZoom(bid)}
               onRenameBlock={(bid, nextLabel) => {
-                if (controlRef.current && activeSessionId) {
-                  void controlRef.current
-                    .setBlockLabel(activeSessionId, bid, nextLabel)
-                    .then(() => refreshView(activeSessionId));
+                if (controlClient && activeSessionId) {
+                  void runControlAction('Rename pane', async () => {
+                    await controlClient.setBlockLabel(activeSessionId, bid, nextLabel);
+                    await refreshView(activeSessionId);
+                  });
                 }
               }}
+              onError={setErrorBanner}
             />
           ) : (
             <div className="empty-stage">

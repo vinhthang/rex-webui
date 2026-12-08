@@ -22,6 +22,7 @@ export interface SplitStageProps {
   onDockBlock?: (blockId: string, anchorBlockId: string) => void;
   onZoomBlock?: (blockId: string) => void;
   onRenameBlock?: (blockId: string, label: string) => void;
+  onError?: (message: string) => void;
   compactMobile?: boolean;
   viewportHeight?: number;
   mobileRawMode?: boolean;
@@ -86,6 +87,7 @@ function LayoutTree({
     onDockBlock,
     onZoomBlock,
     onRenameBlock,
+    onError,
   } = stageProps;
 
   if (node.block_id) {
@@ -125,6 +127,7 @@ function LayoutTree({
           }
           onZoomBlock={onZoomBlock ? () => onZoomBlock(bid) : undefined}
           onRenameBlock={onRenameBlock ? (nextLabel) => onRenameBlock(bid, nextLabel) : undefined}
+          onError={onError}
         />
       </div>
     );
@@ -280,6 +283,7 @@ export function SplitStage(props: SplitStageProps) {
             viewportHeight={props.viewportHeight}
             mobileRawMode={props.mobileRawMode}
             externalSearchSignal={props.externalSearchSignal}
+            onError={props.onError}
             onFocus={() => props.onFocusBlock(activeBid)}
             onResizeFit={(cols, rows) => props.onResizeFit(activeBid, cols, rows)}
           />

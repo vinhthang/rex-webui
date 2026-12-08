@@ -88,13 +88,24 @@ export function createSpeechDictation(opts: SpeechDictationOptions): SpeechDicta
   };
 
   rec.onend = () => {
+    rec.onend = null;
     opts.onEnd?.();
   };
 
-  rec.start();
+  try {
+    rec.start();
+  } catch (err) {
+    rec.onresult = null;
+    rec.onerror = null;
+    rec.onend = null;
+    opts.onError?.((err as Error).message || 'Failed to start voice input.');
+    return null;
+  }
 
   return {
     stop() {
+      rec.onresult = null;
+      rec.onerror = null;
       try {
         rec.stop();
       } catch {
