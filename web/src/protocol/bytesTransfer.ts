@@ -2,6 +2,7 @@ import { parseDataWelcome, toUint8Array } from './apcDemuxer';
 import { buildHelloFrame, decodeBase64Url16 } from './dataStream';
 
 const UPLOAD_CHUNK_BYTES = 64 * 1024;
+const MAX_UPLOAD_BUFFERED_BYTES = 1024 * 1024;
 
 export async function downloadRexFile(opts: {
   wsUrl: string;
@@ -16,7 +17,19 @@ export async function downloadRexFile(opts: {
     ws.binaryType = 'arraybuffer';
     let welcomed = false;
     let sawEof = false;
+    let settled = false;
     const chunks: Uint8Array<ArrayBuffer>[] = [];
+
+    const finishResolve = (b: Blob) => {
+      if (settled) return;
+      settled = true;
+      resolve(b);
+    };
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
 
     ws.onopen = () => ws.send(buildHelloFrame(ticketBytes));
 
@@ -24,9 +37,16 @@ export async function downloadRexFile(opts: {
       const bytes = toUint8Array(ev.data);
       if (!bytes) return;
       if (!welcomed) {
-        const res = parseDataWelcome(bytes);
+        let res: ReturnType<typeof parseDataWelcome>;
+        try {
+          res = parseDataWelcome(bytes);
+        } catch (err) {
+          finishReject(err as Error);
+          ws.close(1002, 'malformed welcome');
+          return;
+        }
         if (res.kind === 'reject') {
-          reject(new Error(`download rejected: 0x${res.reason.toString(16)}`));
+          finishReject(new Error(`download rejected: 0x${res.reason.toString(16)}`));
           ws.close(1000, 'rejected');
           return;
         }
@@ -40,12 +60,12 @@ export async function downloadRexFile(opts: {
       chunks.push(new Uint8Array(bytes.slice().buffer));
     };
 
-    ws.onerror = () => reject(new Error('download websocket error'));
+    ws.onerror = () => finishReject(new Error('download websocket error'));
     ws.onclose = (ev) => {
       if (ev.code === 1000 && sawEof) {
-        resolve(new Blob(chunks));
+        finishResolve(new Blob(chunks));
       } else {
-        reject(new Error(`download incomplete (code=${ev.code}, sawEof=${sawEof})`));
+        finishReject(new Error(`download incomplete (code=${ev.code}, sawEof=${sawEof})`));
       }
     };
   });
@@ -74,12 +94,45 @@ async function uploadSingleFile(
   WSCtor: typeof WebSocket,
 ): Promise<void> {
   const ticketBytes = decodeBase64Url16(ticket);
-  const content = await readBlobBytes(file);
 
   return new Promise<void>((resolve, reject) => {
     const ws = new WSCtor(wsUrl, 'rex.data.bytes.v1');
     ws.binaryType = 'arraybuffer';
     let welcomed = false;
+    let settled = false;
+
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const streamFileChunks = async () => {
+      try {
+        for (let off = 0; off < file.size; off += UPLOAD_CHUNK_BYTES) {
+          while (!settled && ws.readyState === 1 && ws.bufferedAmount > MAX_UPLOAD_BUFFERED_BYTES) {
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          if (settled || ws.readyState !== 1) return;
+          const slice = file.slice(off, Math.min(file.size, off + UPLOAD_CHUNK_BYTES));
+          const chunk = await readBlobBytes(slice);
+          if (settled || ws.readyState !== 1) return;
+          ws.send(chunk);
+        }
+        if (!settled && ws.readyState === 1) {
+          // Mandatory empty binary half-close frame
+          ws.send(new Uint8Array(0));
+        }
+      } catch (err) {
+        finishReject(err as Error);
+        ws.close(1011, 'upload read failed');
+      }
+    };
 
     ws.onopen = () => ws.send(buildHelloFrame(ticketBytes));
 
@@ -87,25 +140,28 @@ async function uploadSingleFile(
       const bytes = toUint8Array(ev.data);
       if (!bytes) return;
       if (!welcomed) {
-        const res = parseDataWelcome(bytes);
+        let res: ReturnType<typeof parseDataWelcome>;
+        try {
+          res = parseDataWelcome(bytes);
+        } catch (err) {
+          finishReject(err as Error);
+          ws.close(1002, 'malformed welcome');
+          return;
+        }
         if (res.kind === 'reject') {
-          reject(new Error(`upload rejected: 0x${res.reason.toString(16)}`));
+          finishReject(new Error(`upload rejected: 0x${res.reason.toString(16)}`));
           ws.close(1000, 'rejected');
           return;
         }
         welcomed = true;
-        for (let off = 0; off < content.length; off += UPLOAD_CHUNK_BYTES) {
-          ws.send(content.subarray(off, Math.min(content.length, off + UPLOAD_CHUNK_BYTES)));
-        }
-        // Mandatory empty binary half-close frame
-        ws.send(new Uint8Array(0));
+        void streamFileChunks();
       }
     };
 
-    ws.onerror = () => reject(new Error('upload websocket error'));
+    ws.onerror = () => finishReject(new Error('upload websocket error'));
     ws.onclose = (ev) => {
-      if (ev.code === 1000) resolve();
-      else reject(new Error(`upload failed (code=${ev.code}, reason=${ev.reason})`));
+      if (ev.code === 1000) finishResolve();
+      else finishReject(new Error(`upload failed (code=${ev.code}, reason=${ev.reason})`));
     };
   });
 }
