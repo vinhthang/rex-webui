@@ -7,8 +7,12 @@ const MAX_UPLOAD_BUFFERED_BYTES = 1024 * 1024;
 export async function downloadRexFile(opts: {
   wsUrl: string;
   ticket: string;
+  maxBytes?: number;
+  signal?: AbortSignal;
   WebSocketCtor?: typeof WebSocket;
 }): Promise<Blob> {
+  const { signal, maxBytes = Infinity } = opts;
+  signal?.throwIfAborted();
   const WSCtor = opts.WebSocketCtor ?? WebSocket;
   const ticketBytes = decodeBase64Url16(opts.ticket);
 
@@ -18,22 +22,33 @@ export async function downloadRexFile(opts: {
     let welcomed = false;
     let sawEof = false;
     let settled = false;
+    let receivedBytes = 0;
     const chunks: Uint8Array<ArrayBuffer>[] = [];
 
     const finishResolve = (b: Blob) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', abortDownload);
       resolve(b);
     };
     const finishReject = (err: Error) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', abortDownload);
       reject(err);
     };
+    const abortDownload = () => {
+      finishReject(signal?.reason ?? new DOMException('Download canceled', 'AbortError'));
+      ws.close(1000, 'download canceled');
+    };
+    signal?.addEventListener('abort', abortDownload, { once: true });
 
-    ws.onopen = () => ws.send(buildHelloFrame(ticketBytes));
+    ws.onopen = () => {
+      if (!settled) ws.send(buildHelloFrame(ticketBytes));
+    };
 
     ws.onmessage = (ev) => {
+      if (settled) return;
       const bytes = toUint8Array(ev.data);
       if (!bytes) return;
       if (!welcomed) {
@@ -57,6 +72,12 @@ export async function downloadRexFile(opts: {
         sawEof = true;
         return;
       }
+      receivedBytes += bytes.length;
+      if (receivedBytes > maxBytes) {
+        finishReject(new RangeError('Download exceeded the byte limit'));
+        ws.close(1000, 'download byte limit');
+        return;
+      }
       chunks.push(new Uint8Array(bytes.slice().buffer));
     };
 
@@ -71,7 +92,7 @@ export async function downloadRexFile(opts: {
   });
 }
 
-async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
+export async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
   if (typeof blob.arrayBuffer === 'function') {
     return new Uint8Array(await blob.arrayBuffer());
   }

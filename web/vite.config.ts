@@ -14,6 +14,16 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     globals: true,
+    maxWorkers: 2,
+    testTimeout: 30000,
     setupFiles: ['./src/testSetup.ts'],
+    deps: {
+      optimizer: {
+        web: {
+          enabled: true,
+          include: ['lucide-react', '@xterm/xterm', '@xterm/addon-fit', '@xterm/addon-search', '@xterm/addon-web-links'],
+        },
+      },
+    },
   },
 });

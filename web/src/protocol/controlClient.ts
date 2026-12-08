@@ -89,7 +89,7 @@ export class RexControlClient {
             kind: 'app',
             platform: 'web',
             name: 'rex-webui',
-            version: '0.5.0',
+            version: '0.6.0',
           },
         };
         if (this.reconnectToken) {

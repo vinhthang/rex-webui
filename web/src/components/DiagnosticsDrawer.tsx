@@ -2,6 +2,12 @@ import { Activity, Trash2, X } from 'lucide-react';
 import type { OwnershipMode } from '../protocol/ownership';
 import type { DiagnosticEvent } from '../protocol/types';
 
+export interface ServerInfo {
+  version?: string;
+  commit?: string;
+  build_time?: string;
+}
+
 export interface DiagnosticsDrawerProps {
   open: boolean;
   hostId: string | null;
@@ -11,6 +17,7 @@ export interface DiagnosticsDrawerProps {
   apiRevision?: number;
   ownershipMode: OwnershipMode;
   wasmReady: boolean;
+  serverInfo?: ServerInfo | null;
   events: DiagnosticEvent[];
   onClear: () => void;
   onClose: () => void;
@@ -25,6 +32,7 @@ export function DiagnosticsDrawer({
   apiRevision,
   ownershipMode,
   wasmReady,
+  serverInfo,
   events,
   onClear,
   onClose,
@@ -50,6 +58,13 @@ export function DiagnosticsDrawer({
       </div>
 
       <div className="drawer-toolbar">
+        {serverInfo && (
+          <div className="diag-kv">
+            <span>Build</span>
+            <code>{[serverInfo.version, serverInfo.commit].filter(Boolean).join(' · ') || '-'}</code>
+            {serverInfo.build_time && <time dateTime={serverInfo.build_time}>{serverInfo.build_time}</time>}
+          </div>
+        )}
         <div className="diag-kv">
           <span>Host</span>
           <code>{hostId || '-'}</code>

@@ -16,4 +16,4 @@ build: wasm
 	mkdir -p cmd/rex-webui/static
 	find cmd/rex-webui/static -mindepth 1 ! -name '.gitkeep' -delete
 	cp -R web/dist/* cmd/rex-webui/static/
-	CGO_ENABLED=0 go build -o bin/rex-webui ./cmd/rex-webui
+	CGO_ENABLED=0 go build -ldflags="-s -w -X github.com/vinhthang/rex-webui/internal/version.GitCommit=$$(git rev-parse --short=12 HEAD) -X github.com/vinhthang/rex-webui/internal/version.BuildTime=$$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o bin/rex-webui ./cmd/rex-webui

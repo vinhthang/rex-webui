@@ -1,11 +1,20 @@
-import { AlertTriangle, Bell, CheckCircle2, Clock3, Loader2, X } from 'lucide-react';
+import { AlertTriangle, Bell, BellOff, CheckCircle2, Clock3, Loader2, X } from 'lucide-react';
 import type { AttentionItem } from '../protocol/types';
+
+export interface InboxNotificationToggle {
+  enabled: boolean;
+  available: boolean;
+  pending: boolean;
+  message: string | null;
+  onToggle: () => void;
+}
 
 export interface AgentInboxDrawerProps {
   open: boolean;
   items: AttentionItem[];
   onClose: () => void;
   onJump: (hostId: string, sessionId: string, blockId: string) => void;
+  notificationToggle?: InboxNotificationToggle;
 }
 
 function StateIcon({ state }: { state: string }) {
@@ -22,7 +31,7 @@ function StateIcon({ state }: { state: string }) {
   }
 }
 
-export function AgentInboxDrawer({ open, items, onClose, onJump }: AgentInboxDrawerProps) {
+export function AgentInboxDrawer({ open, items, onClose, onJump, notificationToggle }: AgentInboxDrawerProps) {
   if (!open) return null;
 
   return (
@@ -36,6 +45,22 @@ export function AgentInboxDrawer({ open, items, onClose, onJump }: AgentInboxDra
           <X size={16} />
         </button>
       </header>
+      {notificationToggle && (
+        <div className="drawer-toolbar inbox-notification-toolbar">
+          <button
+            type="button"
+            className="btn-sm"
+            data-testid="inbox-notify-toggle"
+            aria-pressed={notificationToggle.enabled}
+            disabled={!notificationToggle.available || notificationToggle.pending}
+            onClick={notificationToggle.onToggle}
+          >
+            {notificationToggle.enabled ? <Bell size={14} /> : <BellOff size={14} />}
+            {notificationToggle.available ? 'Browser notifications' : 'Browser notifications unavailable'}
+          </button>
+          {notificationToggle.message && <span className="nav-meta" role="status">{notificationToggle.message}</span>}
+        </div>
+      )}
       <div className="drawer-body">
         {items.length === 0 ? (
           <div className="empty-state">

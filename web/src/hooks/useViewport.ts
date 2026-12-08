@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { MOBILE_BREAKPOINT_PX } from '../protocol/ownership';
+import { parseRouteHash, type RouteTarget } from '../protocol/urlRoute';
 import { installVisualViewportVars } from '../protocol/visualViewport';
 
 const FONT_STORAGE_KEY = 'rex-webui:font-size';
@@ -28,6 +29,8 @@ export interface UseViewportResult {
   sidebarOpen: boolean;
   setSidebarOpen: React.Dispatch<React.SetStateAction<boolean>>;
   mobileScreen: 'home' | 'terminal';
+  pendingRoute: RouteTarget | null;
+  clearPendingRoute: () => void;
   navigateMobileTerminal: () => void;
   navigateMobileHome: () => void;
   fontSize: number;
@@ -38,6 +41,10 @@ export interface UseViewportResult {
  * Manages viewport metrics, mobile home/terminal hash routing, sidebar state, and font zoom.
  */
 export function useViewport(): UseViewportResult {
+  const [initialRoute] = useState(() => parseRouteHash(typeof window !== 'undefined' ? window.location.hash : ''));
+  const [pendingRoute, setPendingRoute] = useState<RouteTarget | null>(() =>
+    initialRoute.hostId || initialRoute.session ? initialRoute : null,
+  );
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1440,
   );
@@ -45,7 +52,7 @@ export function useViewport(): UseViewportResult {
     typeof window !== 'undefined' ? window.visualViewport?.height || window.innerHeight : 900,
   );
   const [mobileScreen, setMobileScreen] = useState<'home' | 'terminal'>(() =>
-    typeof window !== 'undefined' && window.location.hash === '#terminal' ? 'terminal' : 'home',
+    initialRoute.mobileTerminal ? 'terminal' : 'home',
   );
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= MOBILE_BREAKPOINT_PX : true,
@@ -89,7 +96,9 @@ export function useViewport(): UseViewportResult {
       setSidebarOpen((prev) => (snap.width < MOBILE_BREAKPOINT_PX ? false : prev || true));
     });
     const onPopState = () => {
-      setMobileScreen(window.location.hash === '#terminal' ? 'terminal' : 'home');
+      const route = parseRouteHash(window.location.hash);
+      setMobileScreen(route.mobileTerminal ? 'terminal' : 'home');
+      setPendingRoute(route.hostId || route.session ? route : null);
     };
     window.addEventListener('popstate', onPopState);
     return () => {
@@ -98,19 +107,23 @@ export function useViewport(): UseViewportResult {
     };
   }, []);
 
+  const clearPendingRoute = useCallback(() => setPendingRoute(null), []);
+
   const navigateMobileTerminal = useCallback(() => {
+    clearPendingRoute();
     setMobileScreen('terminal');
-    if (typeof window !== 'undefined' && window.location.hash !== '#terminal') {
+    if (typeof window !== 'undefined' && !parseRouteHash(window.location.hash).mobileTerminal) {
       window.history.pushState({ rexMobile: 'terminal' }, '', '#terminal');
     }
-  }, []);
+  }, [clearPendingRoute]);
 
   const navigateMobileHome = useCallback(() => {
+    clearPendingRoute();
     setMobileScreen('home');
-    if (typeof window !== 'undefined' && window.location.hash === '#terminal') {
+    if (typeof window !== 'undefined' && window.location.hash) {
       window.history.replaceState({ rexMobile: 'home' }, '', window.location.pathname + window.location.search);
     }
-  }, []);
+  }, [clearPendingRoute]);
 
   const stepFontSize = useCallback((delta: number) => {
     setFontSize((s) => clampFontSize(s + delta));
@@ -123,6 +136,8 @@ export function useViewport(): UseViewportResult {
     sidebarOpen,
     setSidebarOpen,
     mobileScreen,
+    pendingRoute,
+    clearPendingRoute,
     navigateMobileTerminal,
     navigateMobileHome,
     fontSize,

@@ -18,7 +18,12 @@ COPY --from=web-builder /app/web/dist ./cmd/rex-webui/static
 RUN go run ./cmd/genwasm -out ./cmd/rex-webui/static/ghostsnp.wasm
 ARG TARGETOS=linux
 ARG TARGETARCH=arm64
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/rex-webui ./cmd/rex-webui
+ARG APP_VERSION=0.6.0
+ARG GIT_COMMIT=dev
+ARG BUILD_TIME=""
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
+    -ldflags="-s -w -X github.com/vinhthang/rex-webui/internal/version.AppVersion=${APP_VERSION} -X github.com/vinhthang/rex-webui/internal/version.GitCommit=${GIT_COMMIT} -X github.com/vinhthang/rex-webui/internal/version.BuildTime=${BUILD_TIME}" \
+    -o /out/rex-webui ./cmd/rex-webui
 
 FROM gcr.io/distroless/static-debian12:nonroot
 USER nonroot:nonroot

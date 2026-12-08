@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RexControlClient } from '../protocol/controlClient';
 import { computeOwnershipAction, OwnershipCoordinator, type OwnershipMode } from '../protocol/ownership';
 import { selectTrustedResumeCommand } from '../protocol/paneMetadata';
+import type { RouteTarget } from '../protocol/urlRoute';
 import type {
   AttentionItem,
   DiagnosticEvent,
@@ -36,6 +37,11 @@ function summarizeDiagnosticEvent(evType: string, payload: any): string {
   return payload?.session_id ? `${evType} (${String(payload.session_id).slice(0, 14)})` : evType;
 }
 
+function controlUrl(hostId: string): string {
+  const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${scheme}//${window.location.host}/api/hosts/${encodeURIComponent(hostId)}/control`;
+}
+
 export interface UseControlSessionOptions {
   selectedHostId: string | null;
   setSelectedHostId: (hostId: string) => void;
@@ -44,10 +50,15 @@ export interface UseControlSessionOptions {
   isMobile: boolean;
   mobileScreen: 'home' | 'terminal';
   navigateMobileTerminal: () => void;
+  navigateMobileHome: () => void;
+  preferredRoute?: RouteTarget;
+  onPreferredRouteApplied: () => void;
 }
 
 export interface UseControlSessionResult {
   sessions: SessionSummary[];
+  sessionsReady: boolean;
+  destroyedSessions: ReadonlyMap<string, ReadonlySet<string>>;
   activeSessionId: string | null;
   sessionView: SessionView | null;
   controlClient: RexControlClient | null;
@@ -73,6 +84,7 @@ export interface UseControlSessionResult {
   openHostSession: (hostId: string, sessionId: string) => void;
   createHostSession: (hostId: string, label?: string) => Promise<void>;
   createSessionOnCurrentHost: (label?: string) => Promise<boolean>;
+  handleDestroySession: (targetSessionId?: string, targetHostId?: string) => Promise<void>;
   jumpToAttention: (hostId: string, sessionId: string, blockId: string) => void;
   handleSplit: (direction: 'horizontal' | 'vertical') => Promise<void>;
   handleNewLayer: () => Promise<void>;
@@ -111,10 +123,15 @@ export function useControlSession({
   isMobile,
   mobileScreen,
   navigateMobileTerminal,
+  navigateMobileHome,
+  preferredRoute,
+  onPreferredRouteApplied,
 }: UseControlSessionOptions): UseControlSessionResult {
   const [localAttention, setLocalAttention] = useState<Record<string, AttentionItem>>({});
   const [paneMetaByBlock, setPaneMetaByBlock] = useState<Record<string, PaneMetadata>>({});
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [sessionsHostId, setSessionsHostId] = useState<string | null>(null);
+  const [destroyedSessions, setDestroyedSessions] = useState<ReadonlyMap<string, ReadonlySet<string>>>(new Map());
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessionView, setSessionView] = useState<SessionView | null>(null);
   const [controlClient, setControlClient] = useState<RexControlClient | null>(null);
@@ -129,15 +146,25 @@ export function useControlSession({
   const coordRef = useRef<OwnershipCoordinator | null>(null);
   const paneSizesRef = useRef<Record<string, { cols: number; rows: number }>>({});
   const pendingJumpRef = useRef<{ hostId: string; sessionId: string; blockId?: string } | null>(null);
+  const attachmentRequestRef = useRef(0);
+  const destroyedSessionsRef = useRef(destroyedSessions);
+  const pendingDestructionRef = useRef(new Map<string, { reconcile?: Promise<void> }>());
+  const mobileRef = useRef(isMobile);
+  const preferredRouteRef = useRef(preferredRoute);
+  const applyingRouteRef = useRef<RouteTarget | undefined>(undefined);
+  mobileRef.current = isMobile;
+  preferredRouteRef.current = preferredRoute;
+
+  const sessionsReady = sessionsHostId !== null && sessionsHostId === selectedHostId;
+  const visibleSessions = useMemo(() => {
+    const destroyed = selectedHostId ? destroyedSessions.get(selectedHostId) : undefined;
+    return destroyed ? sessions.filter((session) => !destroyed.has(session.session_id)) : sessions;
+  }, [sessions, selectedHostId, destroyedSessions]);
 
   const updateActiveSessionId = useCallback((sid: string | null) => {
     activeSessionIdRef.current = sid;
     setActiveSessionId(sid);
   }, []);
-
-  useEffect(() => {
-    activeSessionIdRef.current = activeSessionId;
-  }, [activeSessionId]);
 
   const ownershipMode = computeOwnershipAction(viewportWidth, viewOnlyLocked);
 
@@ -152,8 +179,10 @@ export function useControlSession({
   const refreshView = useCallback(async (sid: string) => {
     const ctrl = controlRef.current;
     if (!ctrl) return;
+    const activeAtStart = activeSessionIdRef.current;
     try {
       const view = await ctrl.getView(sid);
+      if (controlRef.current !== ctrl || activeSessionIdRef.current !== activeAtStart) return;
       setSessionView(view);
       const liveBlocks = new Set<string>();
       for (const w of view.windows ?? []) {
@@ -172,7 +201,9 @@ export function useControlSession({
         return changed ? next : prev;
       });
     } catch (err) {
-      setErrorBanner(`Refresh view: ${(err as Error).message}`);
+      if (controlRef.current === ctrl && activeSessionIdRef.current === activeAtStart) {
+        setErrorBanner(`Refresh view: ${(err as Error).message}`);
+      }
     }
   }, []);
 
@@ -180,21 +211,25 @@ export function useControlSession({
     async (sid: string, targetBlockId?: string) => {
       const ctrl = controlRef.current;
       if (!ctrl) return;
+      const request = ++attachmentRequestRef.current;
+      const isCurrent = () => controlRef.current === ctrl && attachmentRequestRef.current === request &&
+        !(selectedHostId && destroyedSessionsRef.current.get(selectedHostId)?.has(sid));
       setErrorBanner(null);
       const view = await ctrl.attachSession(sid);
+      if (!isCurrent()) return;
       updateActiveSessionId(sid);
       setSessionView(view);
       if (targetBlockId) {
         await ctrl.focusBlock(sid, targetBlockId);
         const updated = await ctrl.getView(sid);
-        setSessionView(updated);
+        if (isCurrent()) setSessionView(updated);
       }
       const curWin = view.windows?.find((w) => w.window_id === view.active_window_id) ?? view.windows?.[0];
       const firstBlock = targetBlockId ?? curWin?.focused_block_id ?? collectBlockIds(curWin)[0] ?? undefined;
       if (firstBlock && selectedHostId) {
         try {
           const ps = await ctrl.programStatus(sid, firstBlock);
-          if (ps.records?.length) {
+          if (isCurrent() && ps.records?.length) {
             setLocalAttention((prev) => {
               const next = { ...prev };
               for (const r of ps.records) {
@@ -232,6 +267,90 @@ export function useControlSession({
     [attachAndFocusSession, runControlAction],
   );
 
+  const setSessionDestroyed = useCallback((hostId: string, sid: string, destroyed: boolean) => {
+    const previous = destroyedSessionsRef.current;
+    const previousHostSessions = previous.get(hostId);
+    if (Boolean(previousHostSessions?.has(sid)) === destroyed) return;
+    const hostSessions = new Set(previousHostSessions);
+    if (destroyed) hostSessions.add(sid);
+    else hostSessions.delete(sid);
+
+    const next = new Map(previous);
+    if (hostSessions.size > 0) next.set(hostId, hostSessions);
+    else next.delete(hostId);
+    destroyedSessionsRef.current = next;
+    setDestroyedSessions(next);
+    if (destroyed) {
+      setLocalAttention((items) => Object.fromEntries(
+        Object.entries(items).filter(([, item]) => item.host_id !== hostId || item.session_id !== sid),
+      ));
+    }
+  }, []);
+
+  const reconcileDestroyedSession = useCallback(async (ctrl: RexControlClient, hostId: string, sid: string) => {
+    setSessionDestroyed(hostId, sid, true);
+    if (controlRef.current !== ctrl) return;
+    const wasActive = sid === activeSessionIdRef.current;
+    const attachmentRequest = attachmentRequestRef.current;
+    if (wasActive) {
+      coordRef.current?.reset();
+      paneSizesRef.current = {};
+      setPaneMetaByBlock({});
+      updateActiveSessionId(null);
+      setSessionView(null);
+    }
+    const result = await ctrl.listSessions();
+    if (controlRef.current !== ctrl) return;
+    const destroyed = destroyedSessionsRef.current.get(hostId);
+    const nextList = (result.sessions ?? []).filter((session) => !destroyed?.has(session.session_id));
+    setSessions(nextList);
+    if (wasActive && activeSessionIdRef.current === null && attachmentRequestRef.current === attachmentRequest) {
+      if (nextList.length > 0) {
+        await attachAndFocusSession(nextList[0].session_id);
+      } else if (mobileRef.current) {
+        navigateMobileHome();
+      }
+    }
+  }, [attachAndFocusSession, navigateMobileHome, setSessionDestroyed, updateActiveSessionId]);
+
+  const handleDestroySession = useCallback(async (targetSessionId?: string, targetHostId?: string) => {
+    const sid = targetSessionId ?? activeSessionIdRef.current;
+    const hostId = targetHostId ?? selectedHostId;
+    if (!hostId || !sid) return;
+    const key = `${hostId}/${sid}`;
+    if (pendingDestructionRef.current.has(key) || destroyedSessionsRef.current.get(hostId)?.has(sid)) return;
+    const pending: { reconcile?: Promise<void> } = {};
+    pendingDestructionRef.current.set(key, pending);
+    await runControlAction('Delete session', async () => {
+      try {
+        if (hostId !== selectedHostId) {
+          const temporary = new RexControlClient({ url: controlUrl(hostId) });
+          try {
+            await temporary.connect();
+            await temporary.attachSession(sid);
+            await temporary.destroySession(sid);
+            setSessionDestroyed(hostId, sid, true);
+          } finally {
+            temporary.close();
+          }
+          return;
+        }
+        const ctrl = controlRef.current;
+        if (!ctrl) return;
+        try {
+          await ctrl.destroySession(sid);
+        } catch (err) {
+          if (!/not attached|conflict/i.test((err as Error).message) || controlRef.current !== ctrl) throw err;
+          await ctrl.attachSession(sid);
+          await ctrl.destroySession(sid);
+        }
+        await (pending.reconcile ?? reconcileDestroyedSession(ctrl, hostId, sid));
+      } finally {
+        pendingDestructionRef.current.delete(key);
+      }
+    });
+  }, [reconcileDestroyedSession, setSessionDestroyed, runControlAction, selectedHostId]);
+
   // Connect WebSocket control channel whenever selectedHostId changes
   useEffect(() => {
     if (!selectedHostId) return;
@@ -241,14 +360,12 @@ export function useControlSession({
     coordRef.current = null;
     paneSizesRef.current = {};
     setSessions([]);
+    setSessionsHostId(null);
     updateActiveSessionId(null);
     setSessionView(null);
     setPaneMetaByBlock({});
     setDiagEvents([]);
     setErrorBanner(null);
-
-    const wsBase = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
-    const ctrlUrl = `${wsBase}/api/hosts/${encodeURIComponent(selectedHostId)}/control`;
 
     let cancelled = false;
     const bootstrapAndAttach = async (isReconnect: boolean) => {
@@ -258,8 +375,10 @@ export function useControlSession({
       }
       const boot = await ctrl.bootstrap();
       if (cancelled) return;
-      const list = boot.attach_all?.sessions ?? [];
+      const destroyed = destroyedSessionsRef.current.get(selectedHostId);
+      const list = (boot.attach_all?.sessions ?? []).filter((session) => !destroyed?.has(session.session_id));
       setSessions(list);
+      setSessionsHostId(selectedHostId);
 
       const jump = pendingJumpRef.current;
       if (jump && jump.hostId === selectedHostId) {
@@ -275,27 +394,27 @@ export function useControlSession({
         return;
       }
 
+      if (preferredRouteRef.current?.hostId === selectedHostId) return;
+
       const curSid = activeSessionIdRef.current;
       if (curSid && list.some((s) => s.session_id === curSid)) {
         await attachAndFocusSession(curSid);
         return;
       }
 
-      if (boot.selected_session?.view) {
+      if (boot.selected_session?.view && !destroyed?.has(boot.selected_session.view.session_id)) {
         updateActiveSessionId(boot.selected_session.view.session_id);
         setSessionView(boot.selected_session.view);
       } else if (list.length > 0) {
         await attachAndFocusSession(list[0].session_id);
       } else {
-        const created = await ctrl.createSession('web-main');
-        const after = await ctrl.listSessions();
-        setSessions(after.sessions ?? []);
-        await attachAndFocusSession(created.session_id);
+        updateActiveSessionId(null);
+        setSessionView(null);
       }
     };
 
     const ctrl = new RexControlClient({
-      url: ctrlUrl,
+      url: controlUrl(selectedHostId),
       onConnectionState: (st, reason) => {
         setControlStatus(st);
         if (st === 'reconnecting' && reason) {
@@ -323,22 +442,20 @@ export function useControlSession({
         });
 
         if (evType === 'session_created' && payload?.session) {
+          setSessionDestroyed(selectedHostId, payload.session.session_id, false);
           setSessions((prev) => {
             if (prev.some((s) => s.session_id === payload.session.session_id)) return prev;
             return [...prev, payload.session];
           });
         } else if (evType === 'session_destroyed' && payload?.session_id) {
           const destroyedSid = String(payload.session_id);
-          setSessions((prev) => prev.filter((s) => s.session_id !== destroyedSid));
-          setLocalAttention((prev) => {
-            let changed = false;
-            const next: Record<string, AttentionItem> = {};
-            for (const [k, item] of Object.entries(prev)) {
-              if (item.session_id !== destroyedSid) next[k] = item;
-              else changed = true;
-            }
-            return changed ? next : prev;
-          });
+          setSessionDestroyed(selectedHostId, destroyedSid, true);
+          setSessions((prev) => prev.filter((session) => session.session_id !== destroyedSid));
+          const pending = pendingDestructionRef.current.get(`${selectedHostId}/${destroyedSid}`);
+          if (destroyedSid === activeSessionIdRef.current || (pending && !pending.reconcile)) {
+            const reconcile = runControlAction('Refresh sessions', () => reconcileDestroyedSession(ctrl, selectedHostId, destroyedSid));
+            if (pending) pending.reconcile = reconcile;
+          }
         } else if (evType === 'session_event' && payload?.session_id) {
           const evName = payload.event?.type;
           if (evName === 'block_closed') {
@@ -496,15 +613,31 @@ export function useControlSession({
 
     return () => {
       cancelled = true;
+      controlRef.current = null;
       setControlClient(null);
       ctrl.close();
     };
-  }, [selectedHostId, attachAndFocusSession, refreshView, updateActiveSessionId]);
+  }, [selectedHostId, attachAndFocusSession, reconcileDestroyedSession, setSessionDestroyed, refreshView, runControlAction, updateActiveSessionId]);
+
+  useEffect(() => {
+    if (!preferredRoute || !sessionsReady || preferredRoute.hostId !== selectedHostId ||
+        applyingRouteRef.current === preferredRoute) return;
+    applyingRouteRef.current = preferredRoute;
+    const sid = (
+      visibleSessions.find((s) => s.session_id === preferredRoute.session) ??
+      visibleSessions.find((s) => s.label === preferredRoute.session) ??
+      visibleSessions[0]
+    )?.session_id;
+    void (async () => {
+      if (sid) await switchSession(sid);
+      if (preferredRouteRef.current === preferredRoute) onPreferredRouteApplied();
+    })();
+  }, [preferredRoute, sessionsReady, selectedHostId, visibleSessions, switchSession, onPreferredRouteApplied]);
 
   const activeWindow: WindowView | undefined = useMemo(() => {
-    if (!sessionView?.windows?.length) return undefined;
+    if (!sessionsReady || !sessionView?.windows?.length) return undefined;
     return sessionView.windows.find((w) => w.window_id === sessionView.active_window_id) ?? sessionView.windows[0];
-  }, [sessionView]);
+  }, [sessionsReady, sessionView]);
 
   const activeBlockIds = useMemo(() => collectBlockIds(activeWindow), [activeWindow]);
   const focusedBlockId = activeWindow?.focused_block_id ?? activeBlockIds[0] ?? null;
@@ -535,10 +668,14 @@ export function useControlSession({
 
   const mergedAttention = useMemo(() => {
     const map = new Map<string, AttentionItem>();
-    for (const item of fleetAttention) map.set(item.key, item);
-    for (const [k, item] of Object.entries(localAttention)) map.set(k, item);
+    for (const item of fleetAttention) {
+      if (!destroyedSessions.get(item.host_id)?.has(item.session_id)) map.set(item.key, item);
+    }
+    for (const [k, item] of Object.entries(localAttention)) {
+      if (!destroyedSessions.get(item.host_id)?.has(item.session_id)) map.set(k, item);
+    }
     return Array.from(map.values()).sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
-  }, [fleetAttention, localAttention]);
+  }, [fleetAttention, localAttention, destroyedSessions]);
 
   const unreadAttentionCount = mergedAttention.filter(
     (i) => i.state === 'done' || i.state === 'blocked' || i.state === 'error',
@@ -559,7 +696,7 @@ export function useControlSession({
 
   const openHostSession = useCallback(
     (hostId: string, sessionId: string) => {
-      navigateMobileTerminal();
+      if (isMobile) navigateMobileTerminal();
       if (hostId === selectedHostId) {
         if (sessionId !== activeSessionId) {
           void switchSession(sessionId);
@@ -569,7 +706,7 @@ export function useControlSession({
         setSelectedHostId(hostId);
       }
     },
-    [activeSessionId, navigateMobileTerminal, selectedHostId, setSelectedHostId, switchSession],
+    [activeSessionId, isMobile, navigateMobileTerminal, selectedHostId, setSelectedHostId, switchSession],
   );
 
   const createHostSession = useCallback(
@@ -799,6 +936,7 @@ export function useControlSession({
     if (!ctrl) return;
     try {
       const res = await ctrl.undoClose();
+      if (res.session_id && selectedHostId) setSessionDestroyed(selectedHostId, res.session_id, false);
       const list = await ctrl.listSessions();
       setSessions(list.sessions ?? []);
       const targetSid = res.session_id || activeSessionId;
@@ -808,7 +946,7 @@ export function useControlSession({
     } catch (err) {
       setErrorBanner(`Undo close: ${(err as Error).message}`);
     }
-  }, [activeSessionId, refreshView]);
+  }, [activeSessionId, refreshView, selectedHostId, setSessionDestroyed]);
 
   const handleResizeFit = useCallback(
     (blockId: string, cols: number, rows: number) => {
@@ -850,9 +988,11 @@ export function useControlSession({
   const clearDiagEvents = useCallback(() => setDiagEvents([]), []);
 
   return {
-    sessions,
-    activeSessionId,
-    sessionView,
+    sessions: sessionsReady ? visibleSessions : [],
+    sessionsReady,
+    destroyedSessions,
+    activeSessionId: sessionsReady ? activeSessionId : null,
+    sessionView: sessionsReady ? sessionView : null,
     controlClient,
     controlStatus,
     errorBanner,
@@ -876,6 +1016,7 @@ export function useControlSession({
     openHostSession,
     createHostSession,
     createSessionOnCurrentHost,
+    handleDestroySession,
     jumpToAttention,
     handleSplit,
     handleNewLayer,

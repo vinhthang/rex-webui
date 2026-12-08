@@ -34,7 +34,7 @@ const MODIFIER_KEYS = new Set([
   'ScrollLock',
 ]);
 
-const META_BROWSER_KEYS = new Set(['r', 't', 'w', 'l', 'n', 'q', 'a', '=', '+', '-', '0']);
+const META_BROWSER_KEYS = new Set(['r', 't', 'w', 'l', 'n', 'q', 'a', 'k', 'p', '=', '+', '-', '0']);
 const ZOOM_KEYS = new Set(['=', '+', '-', '0']);
 
 // Disallowed C0 controls (preserving TAB \x09 and LF \x0a), DEL, C1 controls, and bidi overrides.
@@ -68,6 +68,13 @@ function resolveUnshiftedCodepoint(code: string): number {
   return 0;
 }
 
+export function isCommandPaletteShortcut(ev: Pick<KeyEventInput, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>): boolean {
+  const key = ev.key.toLowerCase();
+  if (ev.altKey) return false;
+  return (ev.metaKey && !ev.ctrlKey && key === 'k') ||
+    ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && (key === 'k' || key === 'p'));
+}
+
 function isBrowserShortcut(ev: KeyEventInput, hasSelection: boolean): boolean {
   const lowerKey = (ev.key || '').toLowerCase();
 
@@ -83,6 +90,7 @@ function isBrowserShortcut(ev: KeyEventInput, hasSelection: boolean): boolean {
   if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && !ev.altKey && lowerKey === 'c') return true;
 
   // In-app find, browser tabs/reload/zoom, and DevTools
+  if (isCommandPaletteShortcut(ev)) return true;
   if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && lowerKey === 'f') return true;
   if (ev.metaKey && !ev.ctrlKey && !ev.altKey && META_BROWSER_KEYS.has(lowerKey)) return true;
   if (ev.ctrlKey && !ev.altKey && !ev.metaKey && ZOOM_KEYS.has(ev.key)) return true;

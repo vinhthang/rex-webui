@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { WebglAddon } from '@xterm/addon-webgl';
+import { StrictMode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../../App';
 import { MobileKeybar } from '../MobileKeybar';
@@ -12,8 +14,15 @@ import { TerminalPane } from '../TerminalPane';
 import type { RexControlClient } from '../../protocol/controlClient';
 import type { SnapshotWasmCodec } from '../../protocol/snapshotWasm';
 
+vi.mock('@xterm/addon-webgl', () => ({
+  WebglAddon: vi.fn(function () {
+    return { activate() {}, dispose() {}, onContextLoss() {} };
+  }),
+}));
+
 const noopWasm: SnapshotWasmCodec = {
-  scan: () => ({ status: 'none' }),
+  activeAllocs: () => 0,
+  scan: () => ({ status: 'not_snapshot' }),
 };
 
 function makeMockControl(): RexControlClient {
@@ -29,6 +38,317 @@ function makeMockControl(): RexControlClient {
     uploadBegin: vi.fn().mockResolvedValue({ ticket: 't', expires_in_ms: 1000 }),
   } as unknown as RexControlClient;
 }
+
+function mockSessionFleet(width: number, serverInfo?: { version: string; commit: string; build_time: string }) {
+  const sessionsByHost = {
+    'host-arm': [{ session_id: 's:main', label: 'main' }, { session_id: 's:study', label: 'study' }],
+    'host-x64': [{ session_id: 's:other', label: 'other' }, { session_id: 's:icy', label: 'icy-terrace' }],
+  };
+  const requests: Array<{ host: string; method: string; sid: string }> = [];
+  const connections: FleetSocket[] = [];
+  const view = (host: keyof typeof sessionsByHost, sid: string) => ({
+    session_id: sid,
+    label: sessionsByHost[host].find((session) => session.session_id === sid)?.label,
+    windows: [],
+    revision: 1,
+  });
+  class FleetSocket {
+    readyState = 1;
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: string }) => void) | null = null;
+    host: keyof typeof sessionsByHost;
+    attached = new Set<string>();
+    constructor(url: string) {
+      this.host = new URL(url).pathname.split('/')[3] as keyof typeof sessionsByHost;
+      connections.push(this);
+      queueMicrotask(() => {
+        this.onopen?.();
+        this.emit({ type: 'welcome', api_revision: 31, client: { client_id: 'c:1' } });
+      });
+    }
+    emit(msg: object) {
+      this.onmessage?.({ data: JSON.stringify(msg) });
+    }
+    send(raw: string) {
+      const req = JSON.parse(raw);
+      if (req.type !== 'request') return;
+      const sid = req.payload.session_id;
+      requests.push({ host: this.host, method: req.method, sid });
+      const sessions = sessionsByHost[this.host];
+      let payload: unknown = {};
+      let error: { code: string; message: string } | undefined;
+      switch (req.method) {
+        case 'session.bootstrap': {
+          const session = sessions[0];
+          if (session) this.attached.add(session.session_id);
+          payload = {
+            client_id: 'c:1',
+            attach_all: { sessions },
+            selected_session: session ? { session, view: view(this.host, session.session_id) } : null,
+          };
+          break;
+        }
+        case 'session.attach':
+          this.attached.add(sid);
+          payload = { view: view(this.host, sid) };
+          break;
+        case 'session.view':
+          payload = view(this.host, sid);
+          break;
+        case 'session.list':
+          payload = { sessions };
+          break;
+        case 'session.destroy':
+          if (!this.attached.has(sid)) {
+            error = { code: 'conflict', message: '409 not attached' };
+          } else {
+            sessionsByHost[this.host] = sessions.filter((s) => s.session_id !== sid);
+            this.attached.delete(sid);
+            this.destroyed(sid);
+          }
+          break;
+      }
+      queueMicrotask(() => this.emit({ type: 'response', id: req.id, payload, error }));
+    }
+    destroyed(sid: string) {
+      this.emit({ type: 'event', payload: { type: 'session_destroyed', payload: { session_id: sid } } });
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  const origWidth = window.innerWidth;
+  Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width });
+  vi.stubGlobal('WebSocket', FleetSocket);
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    if (input === '/api/hosts') {
+      return new Response(JSON.stringify({
+        hosts: Object.entries(sessionsByHost).map(([id, sessions]) => ({ id, label: id, status: 'online', sessions })),
+        attention: [],
+      }));
+    }
+    if (input === '/api/me') return serverInfo ? Response.json(serverInfo) : { ok: false };
+    return new Response(readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm')));
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return {
+    requests,
+    sessionsByHost,
+    connections,
+    fetchMock,
+    restore() {
+      vi.unstubAllGlobals();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origWidth });
+      window.history.replaceState({}, '', '/');
+    },
+  };
+}
+
+describe('Batch 1 workbench behavior', () => {
+  it('fetches the server build once per mount and shows it in Mobile Home Diagnostics', async () => {
+    const buildTime = '2026-12-08T08:00:00Z';
+    const fleet = mockSessionFleet(400, { version: '0.6.0', commit: '6dce7f3', build_time: buildTime });
+    const { unmount } = render(<StrictMode><App /></StrictMode>);
+    try {
+      fireEvent.click(screen.getByTestId('diagnostics-toggle'));
+      expect(await screen.findByText('0.6.0 · 6dce7f3')).toBeInTheDocument();
+      expect(screen.getByText(buildTime)).toHaveAttribute('datetime', buildTime);
+      expect(fleet.fetchMock.mock.calls.filter(([url]) => url === '/api/me')).toHaveLength(1);
+    } finally {
+      unmount();
+      fleet.restore();
+    }
+  });
+
+  it.each([1440, 400])('offers a new window and session deletion for an attached empty session at %ipx', async (width) => {
+    const fleet = mockSessionFleet(width);
+    if (width === 400) window.history.replaceState({}, '', '#terminal');
+    const { unmount } = render(<App />);
+    try {
+      const empty = await screen.findByTestId('empty-session-state');
+      expect(empty).toHaveTextContent('main');
+      expect(screen.queryByText('Connecting to Rex host...')).toBeNull();
+      const newWindow = within(empty).getByTestId('empty-session-new-window');
+      expect(newWindow).toHaveTextContent('+ Open New Window');
+      fireEvent.click(newWindow);
+      expect(fleet.requests).toContainEqual({ host: 'host-arm', method: 'session.new_window', sid: 's:main' });
+      const destroy = within(empty).getByTestId('empty-session-destroy');
+      expect(destroy).toHaveTextContent('Delete Session');
+      fireEvent.click(destroy);
+      await waitFor(() => expect(fleet.requests).toContainEqual({ host: 'host-arm', method: 'session.destroy', sid: 's:main' }));
+    } finally {
+      unmount();
+      fleet.restore();
+    }
+  });
+
+  it('confirms desktop session deletion, retries after an attachment conflict, and handles the last session', async () => {
+    const fleet = mockSessionFleet(1440);
+    const { unmount } = render(<App />);
+    try {
+      fireEvent.click(await screen.findByRole('button', { name: 'Delete session study' }));
+      expect(fleet.requests.filter((r) => r.method === 'session.destroy')).toEqual([]);
+      fireEvent.click(screen.getByTestId('confirm-delete-session-s:study'));
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Delete session study' })).toBeNull());
+      await waitFor(() => expect(fleet.requests.filter((r) => r.sid === 's:study').map((r) => r.method))
+        .toEqual(['session.destroy', 'session.attach', 'session.destroy']));
+      fireEvent.click(screen.getByRole('button', { name: 'Delete session main' }));
+      fireEvent.click(screen.getByTestId('confirm-delete-session-s:main'));
+      expect(await screen.findByTestId('no-sessions-state')).toHaveTextContent('+ Create Session');
+    } finally {
+      unmount();
+      fleet.restore();
+    }
+  });
+
+  it('confirms mobile action sheet deletion, opens the next session, and drops stale Mobile Home rows', async () => {
+    const fleet = mockSessionFleet(400);
+    const { unmount } = render(<App />);
+    try {
+      fireEvent.click(await screen.findByTestId('mobile-session-host-arm-main'));
+      await waitFor(() => expect(window.location.hash).toBe('#terminal?host=host-arm&session=main'));
+      window.history.back();
+      await screen.findByTestId('mobile-home-screen');
+      expect(window.location.hash).toBe('');
+      window.history.forward();
+      await screen.findByTestId('mobile-terminal-header');
+      fireEvent.click(screen.getByTestId('mobile-more-btn'));
+      const sheet = within(screen.getByTestId('mobile-action-sheet'));
+      fireEvent.click(sheet.getByRole('button', { name: 'Delete session main' }));
+      fireEvent.click(sheet.getByTestId('confirm-delete-session-s:main'));
+      await waitFor(() => expect(screen.getByTestId('mobile-terminal-header')).toHaveTextContent('study'));
+      expect(fleet.requests).toContainEqual({ host: 'host-arm', method: 'session.attach', sid: 's:study' });
+      fireEvent.click(screen.getByTestId('mobile-back-btn'));
+      expect(window.location.hash).toBe('');
+      expect(screen.queryByTestId('mobile-session-host-arm-main')).toBeNull();
+      fireEvent.click(screen.getByTestId('mobile-session-host-arm-study'));
+      fireEvent.click(await screen.findByTestId('empty-session-destroy'));
+      expect(await screen.findByTestId('no-sessions-state')).toBeInTheDocument();
+      expect(screen.getByTestId('mobile-home-screen')).toBeInTheDocument();
+      expect(screen.queryByTestId('mobile-session-host-arm-study')).toBeNull();
+    } finally {
+      unmount();
+      fleet.restore();
+    }
+  });
+
+  it('deletes Mobile Home sessions on another host through a temporary control connection', async () => {
+    const fleet = mockSessionFleet(400);
+    const { unmount } = render(<App />);
+    try {
+      fireEvent.click(await screen.findByRole('button', { name: 'Delete session icy-terrace' }));
+      fireEvent.click(screen.getByTestId('confirm-delete-session-s:icy'));
+      await waitFor(() => expect(screen.queryByTestId('mobile-session-host-x64-icy-terrace')).toBeNull());
+      expect(fleet.requests.filter((r) => r.host === 'host-x64').map((r) => r.method))
+        .toEqual(['session.attach', 'session.destroy']);
+      expect(fleet.connections.find((connection) => connection.host === 'host-x64')?.readyState).toBe(3);
+    } finally {
+      unmount();
+      fleet.restore();
+    }
+  });
+
+  it('switches away from an active session destroyed by the server', async () => {
+    const fleet = mockSessionFleet(1440);
+    const { unmount } = render(<App />);
+    try {
+      expect(await screen.findByTestId('empty-session-state')).toHaveTextContent('main');
+      fleet.sessionsByHost['host-arm'].shift();
+      act(() => fleet.connections[0].destroyed('s:main'));
+      await waitFor(() => expect(screen.getByTestId('empty-session-state')).toHaveTextContent('study'));
+      expect(fleet.requests).toContainEqual({ host: 'host-arm', method: 'session.attach', sid: 's:study' });
+    } finally {
+      unmount();
+      fleet.restore();
+    }
+  });
+
+  it.each([
+    ['#host=host-x64&session=icy-terrace', 'host-x64', 'icy-terrace'],
+    ['#host=host-x64&session=missing', 'host-x64', 'other'],
+    ['#host=missing&session=icy-terrace', 'host-arm', 'main'],
+  ])('selects and attaches the route for %s', async (hash, host, label) => {
+    const fleet = mockSessionFleet(1440);
+    window.history.replaceState({}, '', hash);
+    const { unmount } = render(<App />);
+    try {
+      expect(await screen.findByTestId('empty-session-state')).toHaveTextContent(label);
+      expect(fleet.connections[0].host).toBe(host);
+      if (label === 'icy-terrace') {
+        expect(fleet.requests).toContainEqual({ host, method: 'session.attach', sid: 's:icy' });
+      }
+      expect(window.location.hash).toBe(`#host=${host}&session=${label}`);
+    } finally {
+      unmount();
+      fleet.restore();
+    }
+  });
+
+  it('reattaches on same-host and cross-host history navigation', async () => {
+    const fleet = mockSessionFleet(1440);
+    const { unmount } = render(<App />);
+    try {
+      expect(await screen.findByTestId('empty-session-state')).toHaveTextContent('main');
+      for (const [host, label] of [['host-arm', 'study'], ['host-x64', 'icy-terrace']]) {
+        act(() => {
+          window.history.replaceState({}, '', `#host=${host}&session=${label}`);
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        });
+        await waitFor(() => expect(screen.getByTestId('empty-session-state')).toHaveTextContent(label));
+      }
+    } finally {
+      unmount();
+      fleet.restore();
+    }
+  });
+
+  it.each(['live VT', 'empty snapshot'] as const)('shows terminal hydration until %s is ready', async (path) => {
+    const control = makeMockControl();
+    vi.mocked(control.dataConnect).mockResolvedValue({ ticket: 'AAECAwQFBgcICQoLDA0ODw', expires_in_ms: 1000 });
+    const wasm = path === 'live VT' ? noopWasm : {
+      ...noopWasm,
+      scan: () => ({ status: 'complete' as const, snapshotLen: 10, cols: 80, rows: 24, trailing: new Uint8Array() }),
+    };
+    let socket: DataSocket | undefined;
+    class DataSocket {
+      onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+      constructor() { socket = this; }
+      close() {}
+    }
+    vi.stubGlobal('WebSocket', DataSocket);
+    const { unmount } = render(
+      <TerminalPane hostId="host-arm" sessionId="s:main" blockId="b:1" focused
+        ownershipMode="observer" control={control} wasm={wasm} compactMobile onFocus={vi.fn()} onResizeFit={vi.fn()} />,
+    );
+    try {
+      expect(screen.getByTestId('pane-hydrating-indicator')).toHaveTextContent('Syncing terminal…');
+      await waitFor(() => expect(socket).toBeDefined());
+      await act(async () => {
+        const welcome = new ArrayBuffer(32);
+        new Uint8Array(welcome)[0] = 0x81;
+        new DataView(welcome).setBigUint64(24, 1n, true);
+        socket?.onmessage?.({ data: welcome });
+        const frame = path === 'live VT' ? 'terminal ready' : 'GHOSTSNP00';
+        socket?.onmessage?.({ data: new TextEncoder().encode(frame).buffer });
+      });
+      expect(screen.queryByTestId('pane-hydrating-indicator')).toBeNull();
+    } finally {
+      unmount();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([true, false])('loads WebGL only outside compact mobile mode (compactMobile=%s)', async (compactMobile) => {
+    vi.mocked(WebglAddon).mockClear();
+    await act(async () => {
+      render(
+        <TerminalPane hostId="host-arm" sessionId="s:main" blockId="b:1" focused ownershipMode="owner"
+          control={makeMockControl()} wasm={noopWasm} compactMobile={compactMobile} onFocus={vi.fn()} onResizeFit={vi.fn()} />,
+      );
+    });
+    expect(WebglAddon).toHaveBeenCalledTimes(compactMobile ? 0 : 1);
+  });
+});
 
 describe('MobileKeybar & AgentInboxDrawer', () => {
   it('latches sticky Ctrl modifier and sends structured client.key then releases latch', () => {
@@ -81,6 +401,7 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       apiRevision: 31,
       ownershipMode: 'owner' as const,
       wasmReady: true,
+      serverInfo: { version: '0.6.0', commit: '6dce7f3' },
       events: [{ seq: 42, at: '08:30:00', eventType: 'process_changed', summary: 'bash -> agy' }],
       onClear: vi.fn(),
       onClose: vi.fn(),
@@ -92,6 +413,8 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
     expect(screen.getByTestId('diagnostics-drawer')).toBeInTheDocument();
     expect(screen.getByText(/rev 31/i)).toBeInTheDocument();
     expect(screen.getByText(/bash -> agy/i)).toBeInTheDocument();
+    expect(screen.getByText('Build')).toBeInTheDocument();
+    expect(screen.getByText('0.6.0 · 6dce7f3')).toBeInTheDocument();
   });
 
   it('renders smart proc·cwd badge, port pill, trusted resume action, and hides redundant OWNER badge', () => {

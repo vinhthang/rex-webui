@@ -64,6 +64,31 @@ func TestServerRoutesHealthMetricsHostsAndMe(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil || payload["email"] != "ops@example.com" {
 		t.Fatalf("unexpected /api/me payload: %s (%v)", rec.Body.String(), err)
 	}
+	if payload["version"] != "0.6.0" || payload["commit"] != "dev" {
+		t.Fatalf("unexpected default build metadata: %s", rec.Body.String())
+	}
+	if _, hasBuildTime := payload["build_time"]; hasBuildTime {
+		t.Fatalf("unexpected build time without a build stamp: %s", rec.Body.String())
+	}
+}
+
+func TestMeReturnsConfiguredBuildMetadata(t *testing.T) {
+	cfg := config.Config{
+		DevLocal:     true,
+		RexVersion:   "0.6.1",
+		RexCommit:    "6dce7f3d75b4",
+		RexBuildTime: "2026-12-08T08:00:00Z",
+	}
+	s := server.New(cfg, nil, hub.New(nil, nil), nil, nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/me", nil))
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("unexpected /api/me response: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	if payload["version"] != cfg.RexVersion || payload["commit"] != cfg.RexCommit || payload["build_time"] != cfg.RexBuildTime {
+		t.Fatalf("unexpected configured build metadata: %s", rec.Body.String())
+	}
 }
 
 func TestStaticIndexNoStoreAndHashedAssetsImmutable(t *testing.T) {
@@ -112,10 +137,64 @@ func TestSecurityHeadersOnStaticAndAPIRoutes(t *testing.T) {
 			t.Fatalf("%s Referrer-Policy=%q", p, got)
 		}
 		csp := rec.Header().Get("Content-Security-Policy")
-		for _, must := range []string{"default-src 'self'", "'wasm-unsafe-eval'", "frame-ancestors 'none'"} {
+		for _, must := range []string{"default-src 'self'", "'wasm-unsafe-eval'", "frame-ancestors 'none'", "manifest-src 'self'", "worker-src 'self'"} {
 			if !strings.Contains(csp, must) {
 				t.Fatalf("%s CSP=%q missing %q", p, csp, must)
 			}
+		}
+	}
+}
+
+func TestStaticServiceWorkerAndAppIcon(t *testing.T) {
+	staticFS := fstest.MapFS{
+		"sw.js":        {Data: []byte("self.skipWaiting();")},
+		"icon-192.png": {Data: []byte("\x89PNG\r\n\x1a\n")},
+	}
+	s := server.New(config.Config{DevLocal: true}, nil, hub.New(nil, nil), nil, staticFS)
+	for _, tt := range []struct {
+		path        string
+		contentType string
+		scope       string
+	}{
+		{"/sw.js", "text/javascript", "/"},
+		{"/icon-192.png", "image/png", ""},
+	} {
+		t.Run(tt.path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tt.path, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d: %s", tt.path, rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Content-Type"); !strings.Contains(got, tt.contentType) {
+				t.Errorf("Content-Type = %q, want %q", got, tt.contentType)
+			}
+			if got := rec.Header().Get("Cache-Control"); !strings.Contains(got, "no-store") {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+			if got := rec.Header().Get("Service-Worker-Allowed"); got != tt.scope {
+				t.Errorf("Service-Worker-Allowed = %q, want %q", got, tt.scope)
+			}
+		})
+	}
+}
+
+func TestWebManifestUsesManifestContentTypeAndNoStore(t *testing.T) {
+	staticFS := fstest.MapFS{
+		"manifest.webmanifest": {Data: []byte(`{"name":"Rex WebUI","display":"standalone"}`)},
+	}
+	s := server.New(config.Config{DevLocal: true}, nil, hub.New(nil, nil), nil, staticFS)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/manifest.webmanifest", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /manifest.webmanifest = %d: %s", rec.Code, rec.Body.String())
+	}
+	for header, want := range map[string]string{
+		"Content-Type":            "application/manifest+json",
+		"Cache-Control":           "no-store",
+		"Content-Security-Policy": "manifest-src 'self'",
+	} {
+		if got := rec.Header().Get(header); !strings.Contains(got, want) {
+			t.Errorf("%s = %q, want it to contain %q", header, got, want)
 		}
 	}
 }

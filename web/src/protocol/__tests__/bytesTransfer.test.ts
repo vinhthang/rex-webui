@@ -82,6 +82,36 @@ describe('rex.data.bytes.v1 upload & download', () => {
     await p;
   });
 
+  it.each(['over the byte limit', 'aborted'] as const)('closes a preview download that is %s', async (reason) => {
+    MockBytesWS.last = null;
+    const controller = new AbortController();
+    const result = downloadRexFile({
+      wsUrl: 'ws://127.0.0.1:8767/api/hosts/host-arm/data',
+      ticket: 'AAECAwQFBgcICQoLDA0ODw',
+      maxBytes: 4,
+      signal: controller.signal,
+      WebSocketCtor: MockBytesWS as unknown as typeof WebSocket,
+    }).then((blob) => ({ blob }), (error) => ({ error }));
+
+    await vi.waitFor(() => expect(MockBytesWS.last?.sent).toHaveLength(1));
+    const ws = MockBytesWS.last!;
+    ws.emit(welcome32());
+    ws.emit(new Uint8Array(4));
+    expect(ws.closedCode).toBeNull();
+    if (reason === 'aborted') controller.abort();
+    else ws.emit(new Uint8Array(1));
+
+    const closeCode = ws.closedCode;
+    if (closeCode === null) {
+      ws.emit(new Uint8Array(0));
+      ws.close();
+    }
+    expect(closeCode).not.toBeNull();
+    expect(await result).toEqual({ error: expect.objectContaining(
+      reason === 'aborted' ? { name: 'AbortError' } : { message: expect.stringMatching(/byte limit/i) },
+    ) });
+  });
+
   it('rejects and closes socket when welcome frame is malformed', async () => {
     MockBytesWS.last = null;
     const dlP = downloadRexFile({

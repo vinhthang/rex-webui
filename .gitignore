@@ -2,8 +2,8 @@ bin/
 web/node_modules/
 web/dist/
 web/public/ghostsnp.wasm
-cmd/rex-webui/static/assets/
-cmd/rex-webui/static/ghostsnp.wasm
-cmd/rex-webui/static/index.html
+cmd/rex-webui/static/*
+!cmd/rex-webui/static/.gitkeep
 *.log
 .DS_Store
+.pnpm-store/

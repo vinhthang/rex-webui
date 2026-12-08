@@ -34,6 +34,7 @@ export interface DataStreamOptions {
   fetchTicket: () => Promise<string>;
   fetchInitialVt: () => Promise<string>;
   onVtData: (bytes: Uint8Array) => void;
+  onHydrated?: () => void;
   onApc?: (msg: RexApcMessage) => void;
   onClosedForever?: (code: number, reason: string) => void;
   WebSocketCtor?: typeof WebSocket;
@@ -60,6 +61,7 @@ export class RexTerminalDataStream {
   private receivedBytes = 0n;
   private phase: 'snapshot' | 'hydrating' | 'streaming' = 'snapshot';
   private hydrationGen = 0;
+  private hydrated = false;
   private snapChunks: Uint8Array[] = [];
   private snapLenTotal = 0;
   private postSnapQueue: Uint8Array[] = [];
@@ -74,6 +76,7 @@ export class RexTerminalDataStream {
 
   start(): void {
     this.stopped = false;
+    this.hydrated = false;
     void this.openConnection(false);
   }
 
@@ -115,9 +118,6 @@ export class RexTerminalDataStream {
     try {
       if (resume && this.reconnectToken) {
         handshakeFrame = buildResumeFrame(this.reconnectToken, this.receivedBytes);
-        if (this.phase !== 'hydrating') {
-          this.phase = 'streaming';
-        }
       } else {
         const ticket = decodeBase64Url16(await this.opts.fetchTicket());
         if (this.stopped) return;
@@ -187,6 +187,7 @@ export class RexTerminalDataStream {
       this.ws = null;
       if (this.stopped) return;
       if (ev.code === 1000 || ev.code === 4000) {
+        this.hydrationGen++;
         this.opts.onClosedForever?.(ev.code, ev.reason);
         return;
       }
@@ -214,8 +215,7 @@ export class RexTerminalDataStream {
         this.phase = 'hydrating';
         void this.hydrateInitialScreen(this.hydrationGen);
       } else {
-        this.phase = 'streaming';
-        this.demuxer?.push(joined);
+        this.startStreaming(joined);
       }
       return;
     }
@@ -228,8 +228,7 @@ export class RexTerminalDataStream {
       const joined = concatChunks(this.snapChunks, this.snapLenTotal);
       this.snapChunks = [];
       this.snapLenTotal = 0;
-      this.phase = 'streaming';
-      this.demuxer?.push(joined);
+      this.startStreaming(joined);
       return;
     }
     if (this.snapLenTotal < 10) {
@@ -264,8 +263,15 @@ export class RexTerminalDataStream {
     }
 
     // Fallback for non-snapshot streams: pass straight through APC demuxer
+    this.startStreaming(joined);
+  }
+
+  private startStreaming(initialChunk?: Uint8Array): void {
     this.phase = 'streaming';
-    this.demuxer?.push(joined);
+    if (initialChunk) this.demuxer?.push(initialChunk);
+    if (this.hydrated || this.stopped) return;
+    this.hydrated = true;
+    this.opts.onHydrated?.();
   }
 
   private async hydrateInitialScreen(gen: number): Promise<void> {
@@ -283,7 +289,7 @@ export class RexTerminalDataStream {
           this.demuxer?.push(q);
         }
         this.postSnapQueue = [];
-        this.phase = 'streaming';
+        this.startStreaming();
       }
     }
   }

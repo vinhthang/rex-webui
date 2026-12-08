@@ -15,6 +15,7 @@ import (
 	"github.com/vinhthang/rex-webui/internal/auth"
 	"github.com/vinhthang/rex-webui/internal/config"
 	"github.com/vinhthang/rex-webui/internal/hub"
+	"github.com/vinhthang/rex-webui/internal/version"
 	"github.com/vinhthang/rex-webui/internal/wsproxy"
 )
 
@@ -40,6 +41,7 @@ func New(cfg config.Config, guard *auth.Guard, h *hub.Hub, dial DialFunc, static
 
 func NewWithOptions(cfg config.Config, guard *auth.Guard, h *hub.Hub, dial DialFunc, staticFS fs.FS, opts Options) *Server {
 	_ = mime.AddExtensionType(".wasm", "application/wasm")
+	_ = mime.AddExtensionType(".webmanifest", "application/manifest+json")
 	if opts.SSEHeartbeat <= 0 {
 		opts.SSEHeartbeat = 20 * time.Second
 	}
@@ -58,7 +60,7 @@ func NewWithOptions(cfg config.Config, guard *auth.Guard, h *hub.Hub, dial DialF
 	}
 }
 
-const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 
 func withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -118,11 +120,24 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	appVersion := s.cfg.RexVersion
+	if appVersion == "" {
+		appVersion = version.AppVersion
+	}
+	commit := s.cfg.RexCommit
+	if commit == "" {
+		commit = version.ShortCommit()
+	}
+	payload := map[string]any{
 		"email":     auth.UserFromContext(r.Context()),
 		"dev_local": s.cfg.DevLocal,
-		"version":   s.cfg.RexVersion,
-	})
+		"version":   appVersion,
+		"commit":    commit,
+	}
+	if s.cfg.RexBuildTime != "" {
+		payload["build_time"] = s.cfg.RexBuildTime
+	}
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func (s *Server) handleHosts(w http.ResponseWriter, _ *http.Request) {
@@ -220,8 +235,15 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 		w.Header().Set("Pragma", "no-cache")
 	}
-	if strings.HasSuffix(clean, ".wasm") {
+	switch path.Ext(clean) {
+	case ".wasm":
 		w.Header().Set("Content-Type", "application/wasm")
+	case ".webmanifest":
+		w.Header().Set("Content-Type", "application/manifest+json")
+	}
+	if clean == "sw.js" {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		w.Header().Set("Service-Worker-Allowed", "/")
 	}
 	http.ServeFileFS(w, r, s.static, clean)
 }

@@ -46,6 +46,58 @@ function makeWelcomeFrame(nonce: bigint): Uint8Array {
 }
 
 describe('RexTerminalDataStream', () => {
+  it.each(['complete', 'error', 'no snapshot'] as const)(
+    'notifies once when initial hydration finishes (%s)',
+    async (path) => {
+      FakeBinaryWS.instances = [];
+      const wasm = await loadSnapshotWasm(readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm')));
+      let resolveInitial!: (vt: string) => void;
+      const initialVt = new Promise<string>((resolve) => { resolveInitial = resolve; });
+      const vtChunks: string[] = [];
+      const onHydrated = vi.fn(() => {
+        expect(vtChunks.join('')).toBe(path === 'no snapshot' ? 'live output' : 'initial screen');
+      });
+      const fetchInitialVt = vi.fn(() => initialVt);
+      const stream = new RexTerminalDataStream({
+        url: 'ws://127.0.0.1:8767/api/hosts/host-arm/data',
+        wasm,
+        fetchTicket: async () => 'AAECAwQFBgcICQoLDA0ODw',
+        fetchInitialVt,
+        onVtData: (bytes) => vtChunks.push(new TextDecoder().decode(bytes)),
+        onHydrated,
+        WebSocketCtor: FakeBinaryWS as unknown as typeof WebSocket,
+      });
+
+      try {
+        stream.start();
+        await vi.waitFor(() => expect(FakeBinaryWS.instances[0]?.sent).toHaveLength(1));
+        const ws = FakeBinaryWS.instances[0];
+        ws.emitBinary(makeWelcomeFrame(1n));
+        expect(onHydrated).not.toHaveBeenCalled();
+        if (path === 'no snapshot') {
+          ws.emitBinary(new TextEncoder().encode('live output'));
+          expect(fetchInitialVt).not.toHaveBeenCalled();
+        } else {
+          const snapshot = encodeTestSnapshot(80, 24, new Uint8Array([1, 2, 3, 4]));
+          if (path === 'error') snapshot[snapshot.length - 12] ^= 0xff;
+          expect(wasm.scan(snapshot).status).toBe(path);
+          ws.emitBinary(snapshot);
+          expect(fetchInitialVt).toHaveBeenCalledOnce();
+          expect(onHydrated).not.toHaveBeenCalled();
+          resolveInitial('initial screen');
+        }
+        await vi.waitFor(() => expect(onHydrated).toHaveBeenCalledOnce());
+        ws.emitBinary(new TextEncoder().encode(' more output'));
+        ws.close(1006, 'reconnect');
+        await vi.waitFor(() => expect(FakeBinaryWS.instances[1]?.sent).toHaveLength(1));
+        FakeBinaryWS.instances[1].emitBinary(makeWelcomeFrame(1n));
+        expect(onHydrated).toHaveBeenCalledOnce();
+      } finally {
+        stream.stop();
+      }
+    },
+  );
+
   it('performs HELLO -> WELCOME -> ghostsnp.wasm scan -> format(vt) hydration -> live APC demux -> RESUME', async () => {
     FakeBinaryWS.instances = [];
     const wasm = await loadSnapshotWasm(readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm')));

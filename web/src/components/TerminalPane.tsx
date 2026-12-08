@@ -95,6 +95,7 @@ export function TerminalPane({
   const onResizeFitRef = useRef(onResizeFit);
   const [dropActive, setDropActive] = useState(false);
   const [streamStatus, setStreamStatus] = useState<'connecting' | 'live' | 'exited'>('connecting');
+  const [hydrating, setHydrating] = useState(true);
   const [remoteDims, setRemoteDims] = useState<string>('');
   const [localMeta, setLocalMeta] = useState<PaneMetadata>({ ports: [], resumeRecords: [] });
   const [searchOpen, setSearchOpen] = useState(false);
@@ -115,6 +116,8 @@ export function TerminalPane({
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+    setHydrating(true);
+    setStreamStatus('connecting');
 
     const initialFont = fontSize ?? (window.innerWidth < 900 ? 12 : 13);
     const term = new Terminal({
@@ -139,15 +142,17 @@ export function TerminalPane({
     term.open(el);
 
     let webgl: WebglAddon | null = null;
-    try {
-      webgl = new WebglAddon();
-      webgl.onContextLoss(() => {
-        webgl?.dispose();
-        webgl = null;
-      });
-      term.loadAddon(webgl);
-    } catch {
-      // Fallback transparently to DOM/Canvas renderer
+    if (!compactRef.current) {
+      try {
+        webgl = new WebglAddon();
+        webgl.onContextLoss(() => {
+          webgl?.dispose();
+          webgl = null;
+        });
+        term.loadAddon(webgl);
+      } catch {
+        // xterm keeps its default renderer when WebGL is unavailable.
+      }
     }
 
     // Consume all terminal queries silently on the browser side because Rex's server-side
@@ -224,6 +229,15 @@ export function TerminalPane({
 
     const wsBase = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
     const dataUrl = `${wsBase}/api/hosts/${encodeURIComponent(hostId)}/data`;
+    let hydrationRaf: number | undefined;
+    const markLive = () => {
+      setHydrating(false);
+      setStreamStatus((status) => (status === 'exited' ? 'exited' : 'live'));
+    };
+    const markExited = () => {
+      setHydrating(false);
+      setStreamStatus('exited');
+    };
 
     const stream = new RexTerminalDataStream({
       url: dataUrl,
@@ -234,8 +248,20 @@ export function TerminalPane({
       },
       fetchInitialVt: () => control.terminalFormatVt(sessionId, blockId),
       onVtData: (bytes) => {
-        setStreamStatus('live');
+        markLive();
         term.write(bytes);
+      },
+      onHydrated: () => {
+        markLive();
+        hydrationRaf = requestAnimationFrame(() => {
+          const terminal = termRef.current;
+          if (!terminal) return;
+          fitRef.current?.fit();
+          terminal.refresh(0, Math.max(0, terminal.rows - 1));
+          if (ownershipRef.current === 'owner') {
+            onResizeFitRef.current(terminal.cols, terminal.rows);
+          }
+        });
       },
       onApc: (msg) => {
         if (msg.type === 'resize' && typeof msg.cols === 'number' && typeof msg.rows === 'number') {
@@ -254,12 +280,10 @@ export function TerminalPane({
             term.options.theme = { ...term.options.theme, ...nextTheme };
           }
         } else if (msg.type === 'child_exited') {
-          setStreamStatus('exited');
+          markExited();
         }
       },
-      onClosedForever: () => {
-        setStreamStatus('exited');
-      },
+      onClosedForever: markExited,
     });
     stream.start();
 
@@ -273,6 +297,7 @@ export function TerminalPane({
     return () => {
       alive = false;
       cancelAnimationFrame(fitRaf);
+      if (hydrationRaf !== undefined) cancelAnimationFrame(hydrationRaf);
       el.removeEventListener('paste', onPasteCapture, true);
       ro.disconnect();
       onScrollDisp.dispose();
@@ -654,6 +679,11 @@ export function TerminalPane({
           touchDragRef.current = null;
         }}
       />
+      {hydrating && streamStatus === 'connecting' && (
+        <div className="pane-hydrating-pill" data-testid="pane-hydrating-indicator" role="status">
+          Syncing terminal…
+        </div>
+      )}
       {isScrolledUp && (
         <button
           type="button"

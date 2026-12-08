@@ -8,16 +8,21 @@ import {
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import type { AttentionItem, HostSummary, SessionSummary } from '../protocol/types';
+import { usePwaInstall } from '../hooks/usePwaInstall';
+import { InstallAppButton, InstallAppModal } from './InstallAppModal';
+import { SessionDeleteControl } from './SessionDeleteControl';
 
 export interface MobileHomeScreenProps {
   hosts: HostSummary[];
   selectedHostId: string | null;
   activeSessionId: string | null;
   liveSessions: SessionSummary[];
+  liveSessionsReady?: boolean;
   attention: AttentionItem[];
   unreadAttentionCount: number;
   onOpenSession: (hostId: string, sessionId: string) => void;
   onCreateSession: (hostId: string, label?: string) => void | Promise<void>;
+  onDestroySession?: (sessionId: string, hostId: string) => Promise<void>;
   onOpenInbox: () => void;
   onOpenDiagnostics: () => void;
   onJumpAttention: (hostId: string, sessionId: string, blockId: string) => void;
@@ -28,16 +33,19 @@ export function MobileHomeScreen({
   selectedHostId,
   activeSessionId,
   liveSessions,
+  liveSessionsReady = liveSessions.length > 0,
   attention,
   unreadAttentionCount,
   onOpenSession,
   onCreateSession,
+  onDestroySession,
   onOpenInbox,
   onOpenDiagnostics,
   onJumpAttention,
 }: MobileHomeScreenProps) {
   const [newLabelByHost, setNewLabelByHost] = useState<Record<string, string>>({});
   const onlineCount = hosts.filter((h) => h.status === 'online').length;
+  const install = usePwaInstall();
 
   return (
     <div className="mobile-home" data-testid="mobile-home-screen">
@@ -48,6 +56,7 @@ export function MobileHomeScreen({
           <span className="brand-tag">MOBILE</span>
         </div>
         <div className="mobile-home-header-actions">
+          <InstallAppButton install={install} />
           <span className="host-pill status-online">
             {onlineCount}/{hosts.length} online
           </span>
@@ -103,7 +112,7 @@ export function MobileHomeScreen({
           ) : (
             hosts.map((host) => {
               const hostSessions =
-                host.id === selectedHostId && liveSessions.length > 0
+                host.id === selectedHostId && liveSessionsReady
                   ? liveSessions
                   : host.sessions ?? [];
               const draft = newLabelByHost[host.id] ?? '';
@@ -124,34 +133,44 @@ export function MobileHomeScreen({
 
                   <div className="mobile-session-list">
                     {hostSessions.length === 0 ? (
-                      <button
-                        type="button"
-                        className="mobile-empty-start-btn"
-                        onClick={() => void onCreateSession(host.id, 'mobile')}
-                      >
-                        <Plus size={15} />
-                        <span>Start shell session on {host.label || host.id}</span>
-                      </button>
+                      <div data-testid="no-sessions-state">
+                        <button
+                          type="button"
+                          className="mobile-empty-start-btn"
+                          onClick={() => void onCreateSession(host.id, 'mobile')}
+                        >
+                          <Plus size={15} />
+                          <span>Start shell session on {host.label || host.id}</span>
+                        </button>
+                      </div>
                     ) : (
                       hostSessions.map((s) => {
                         const isCurrent = host.id === selectedHostId && s.session_id === activeSessionId;
                         return (
-                          <button
-                            key={s.session_id}
-                            type="button"
-                            className={`mobile-session-row ${isCurrent ? 'current' : ''}`}
-                            data-testid={`mobile-session-${host.id}-${s.label || s.session_id}`}
-                            onClick={() => onOpenSession(host.id, s.session_id)}
-                          >
-                            <div className="mobile-session-main">
-                              <TerminalIcon size={15} className="folder-ico" />
-                              <span className="mobile-session-name">
-                                {s.label || s.session_id.slice(0, 14)}
-                              </span>
-                              {isCurrent && <span className="mobile-live-tag">active</span>}
-                            </div>
-                            <ChevronRight size={16} className="mobile-row-chev" />
-                          </button>
+                          <div key={s.session_id} className="session-row">
+                            <button
+                              type="button"
+                              className={`mobile-session-row ${isCurrent ? 'current' : ''}`}
+                              data-testid={`mobile-session-${host.id}-${s.label || s.session_id}`}
+                              onClick={() => onOpenSession(host.id, s.session_id)}
+                            >
+                              <div className="mobile-session-main">
+                                <TerminalIcon size={15} className="folder-ico" />
+                                <span className="mobile-session-name">
+                                  {s.label || s.session_id.slice(0, 14)}
+                                </span>
+                                {isCurrent && <span className="mobile-live-tag">active</span>}
+                              </div>
+                              <ChevronRight size={16} className="mobile-row-chev" />
+                            </button>
+                            {onDestroySession && (
+                              <SessionDeleteControl
+                                sessionId={s.session_id}
+                                label={s.label || s.session_id}
+                                onDelete={() => void onDestroySession(s.session_id, host.id)}
+                              />
+                            )}
+                          </div>
                         );
                       })
                     )}
@@ -190,6 +209,7 @@ export function MobileHomeScreen({
           )}
         </section>
       </div>
+      <InstallAppModal install={install} />
     </div>
   );
 }

@@ -9,8 +9,9 @@ import {
   RefreshCw,
   Search,
 } from 'lucide-react';
-import { AgentInboxDrawer } from './AgentInboxDrawer';
-import { DiagnosticsDrawer } from './DiagnosticsDrawer';
+import { AgentInboxDrawer, type InboxNotificationToggle } from './AgentInboxDrawer';
+import { DiagnosticsDrawer, type ServerInfo } from './DiagnosticsDrawer';
+import { EmptySessionCard } from './EmptySessionCard';
 import { FileExplorerDrawer } from './FileExplorerDrawer';
 import { MobileActionSheet } from './MobileActionSheet';
 import { MobileKeybar } from './MobileKeybar';
@@ -58,15 +59,18 @@ export interface MobileTerminalViewProps {
   filesOpen: boolean;
   diagnosticsOpen: boolean;
   diagEvents: DiagnosticEvent[];
+  serverInfo?: ServerInfo | null;
   onToggleDrawer: (target: 'inbox' | 'files' | 'diagnostics') => void;
   onCloseInbox: () => void;
   onCloseFiles: () => void;
   onCloseDiagnostics: () => void;
   onClearDiagEvents: () => void;
   onJumpAttention: (hostId: string, sessionId: string, blockId: string) => void;
+  notificationToggle: InboxNotificationToggle;
   onNavigateHome: () => void;
   onFocusWindow: (windowId: string) => Promise<void>;
   onNewWindow: () => Promise<void>;
+  onDestroySession: (targetSessionId?: string, targetHostId?: string) => Promise<void>;
   onCloseWindow: (windowId: string) => Promise<void>;
   onFocusBlock: (blockId: string) => Promise<void>;
   onCloseBlock: (blockId: string) => Promise<void>;
@@ -113,15 +117,18 @@ export function MobileTerminalView({
   filesOpen,
   diagnosticsOpen,
   diagEvents,
+  serverInfo,
   onToggleDrawer,
   onCloseInbox,
   onCloseFiles,
   onCloseDiagnostics,
   onClearDiagEvents,
   onJumpAttention,
+  notificationToggle,
   onNavigateHome,
   onFocusWindow,
   onNewWindow,
+  onDestroySession,
   onCloseWindow,
   onFocusBlock,
   onCloseBlock,
@@ -275,7 +282,9 @@ export function MobileTerminalView({
           mobileRawMode ? 'is-raw-mode' : mobileKeysOpen ? 'has-keys-open' : ''
         }`}
       >
-        {mobileReaderOpen ? (
+        {wasm && activeSessionId && sessionView?.session_id === activeSessionId && !activeWindow ? (
+          <EmptySessionCard label={activeSessionLabel} onNewWindow={onNewWindow} onDestroySession={onDestroySession} />
+        ) : mobileReaderOpen && activeWindow ? (
           <div ref={readerRef} className="mobile-reader-view" data-testid="mobile-reader-view">
             <div className="mobile-reader-bar">
               <span className="nav-meta">Unwrapped scrollback ({activeSessionLabel})</span>
@@ -338,6 +347,9 @@ export function MobileTerminalView({
 
       <MobileActionSheet
         open={mobileSheetOpen}
+        activeSessionId={activeSessionId}
+        activeSessionLabel={activeSessionLabel}
+        onDestroySession={(sid) => void onDestroySession(sid)}
         windows={sessionView?.windows ?? []}
         activeWindow={activeWindow}
         stashedLayers={stashedLayers}
@@ -373,12 +385,14 @@ export function MobileTerminalView({
         items={mergedAttention}
         onClose={onCloseInbox}
         onJump={onJumpAttention}
+        notificationToggle={notificationToggle}
       />
       <FileExplorerDrawer
         open={filesOpen}
         hostId={selectedHostId}
         sessionId={activeSessionId}
         blockId={focusedBlockId}
+        initialCwd={focusedBlockId ? paneMetaByBlock[focusedBlockId]?.cwd : undefined}
         control={controlClient}
         onClose={onCloseFiles}
       />
@@ -391,6 +405,7 @@ export function MobileTerminalView({
         apiRevision={activeHost?.api_revision}
         ownershipMode={ownershipMode}
         wasmReady={Boolean(wasm)}
+        serverInfo={serverInfo}
         events={diagEvents}
         onClear={onClearDiagEvents}
         onClose={onCloseDiagnostics}

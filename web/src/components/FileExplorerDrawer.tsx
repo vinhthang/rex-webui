@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
-import { Download, FileText, Folder, RefreshCw, Upload, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ClipboardPaste, Download, Eye, FileText, Folder, RefreshCw, Upload, X } from 'lucide-react';
 import type { RexControlClient } from '../protocol/controlClient';
-import { downloadRexFile, uploadRexFileBatch } from '../protocol/bytesTransfer';
+import { downloadRexFile, readBlobBytes, uploadRexFileBatch } from '../protocol/bytesTransfer';
+import { cleanPasteText } from '../protocol/keyMapper';
 import type { ListDirResult } from '../protocol/types';
 
 export interface FileExplorerDrawerProps {
@@ -9,8 +10,42 @@ export interface FileExplorerDrawerProps {
   hostId: string | null;
   sessionId: string | null;
   blockId: string | null;
+  initialCwd?: string;
   control: RexControlClient | null;
   onClose: () => void;
+}
+
+const PREVIEW_MAX_BYTES = 256 * 1024;
+const PREVIEW_TOO_LARGE = 'File too large to preview (256 KB limit).';
+
+type FilePreview = { name: string } & (
+  | { kind: 'loading' }
+  | { kind: 'text'; text: string }
+  | { kind: 'binary' }
+  | { kind: 'error'; message: string }
+);
+
+function joinPath(dir: string, name: string): string {
+  return dir.endsWith('/') ? dir + name : dir + '/' + name;
+}
+
+function formatFileSize(bytes: number): string {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) {
+    bytes /= 1024;
+    unit++;
+  }
+  return bytes.toFixed(unit ? 1 : 0) + ' ' + units[unit];
+}
+
+function decodePreview(bytes: Uint8Array): string | null {
+  if (bytes.includes(0)) return null;
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
 }
 
 export function FileExplorerDrawer({
@@ -18,6 +53,7 @@ export function FileExplorerDrawer({
   hostId,
   sessionId,
   blockId,
+  initialCwd,
   control,
   onClose,
 }: FileExplorerDrawerProps) {
@@ -26,10 +62,23 @@ export function FileExplorerDrawer({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [showDotfiles, setShowDotfiles] = useState(false);
+  const [preview, setPreview] = useState<FilePreview | null>(null);
   const reqSeqRef = useRef(0);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const previewRequestRef = useRef<AbortController | null>(null);
+  const initialCwdRef = useRef(initialCwd);
+  initialCwdRef.current = initialCwd;
 
-  const loadDir = async (targetPath: string) => {
+  const clearPreview = useCallback(() => {
+    previewRequestRef.current?.abort();
+    previewRequestRef.current = null;
+    setPreview(null);
+  }, []);
+
+  const loadDir = useCallback(async (targetPath: string) => {
     if (!control || !sessionId || !blockId) return;
+    clearPreview();
     const seq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
@@ -46,26 +95,93 @@ export function FileExplorerDrawer({
         setLoading(false);
       }
     }
-  };
+  }, [blockId, clearPreview, control, sessionId]);
 
   useEffect(() => {
-    reqSeqRef.current++;
     setListing(null);
     setCwd('');
     setError(null);
     setStatusMsg(null);
-  }, [hostId, sessionId]);
+    setLoading(false);
+    clearPreview();
+    if (open) void loadDir(initialCwdRef.current ?? '');
+    return () => {
+      reqSeqRef.current++;
+      previewRequestRef.current?.abort();
+    };
+  }, [open, hostId, loadDir, clearPreview]);
 
   useEffect(() => {
-    if (open && control && sessionId && blockId) {
-      void loadDir('');
-    }
-  }, [open, hostId, sessionId, blockId, control]);
+    if (!open) return;
+    const previous = document.activeElement;
+    closeButtonRef.current?.focus();
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+      event.preventDefault();
+      if (preview) clearPreview();
+      else onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose, preview, clearPreview]);
 
   if (!open) return null;
 
   const wsBase = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
   const dataWsUrl = `${wsBase}/api/hosts/${encodeURIComponent(hostId || '')}/data`;
+
+  const insertPath = async (name: string) => {
+    if (!control || !sessionId || !blockId || !listing) return;
+    const path = joinPath(listing.path, name);
+    setError(null);
+    try {
+      if (path !== cleanPasteText(path)) throw new Error('Path contains characters that cannot be pasted safely.');
+      await control.sendPaste(sessionId, blockId, "'" + path.replace(/'/g, "'\\''") + "'");
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const previewFile = async (name: string, size: number | undefined) => {
+    if (!control || !sessionId || !blockId || !listing || loading) return;
+    clearPreview();
+    if (size !== undefined && size > PREVIEW_MAX_BYTES) {
+      setPreview({ name, kind: 'error', message: PREVIEW_TOO_LARGE });
+      return;
+    }
+    const request = new AbortController();
+    const { signal } = request;
+    previewRequestRef.current = request;
+    setPreview({ name, kind: 'loading' });
+    try {
+      const path = joinPath(listing.path, name);
+      const meta = await control.downloadBegin(sessionId, blockId, 'download:' + crypto.randomUUID(), path);
+      if (signal.aborted) return;
+      if (meta.size > PREVIEW_MAX_BYTES) {
+        setPreview({ name, kind: 'error', message: PREVIEW_TOO_LARGE });
+        return;
+      }
+      const blob = await downloadRexFile({ wsUrl: dataWsUrl, ticket: meta.ticket, maxBytes: PREVIEW_MAX_BYTES, signal });
+      if (signal.aborted) return;
+      const text = decodePreview(await readBlobBytes(blob));
+      if (!signal.aborted) {
+        setPreview(text === null ? { name, kind: 'binary' } : { name, kind: 'text', text });
+      }
+    } catch (err) {
+      if (!signal.aborted) {
+        setPreview({ name, kind: 'error', message: err instanceof RangeError ? PREVIEW_TOO_LARGE : (err as Error).message });
+      }
+    } finally {
+      if (previewRequestRef.current === request) previewRequestRef.current = null;
+    }
+  };
 
   const handleDownload = async (name: string) => {
     if (!control || !sessionId || !blockId || !listing) return;
@@ -73,7 +189,7 @@ export function FileExplorerDrawer({
     setStatusMsg(`Downloading ${name}...`);
     try {
       const ref = `download:${crypto.randomUUID()}`;
-      const fullPath = listing.path === '/' ? `/${name}` : `${listing.path}/${name}`;
+      const fullPath = joinPath(listing.path, name);
       const meta = await control.downloadBegin(sessionId, blockId, ref, fullPath);
       const blob = await downloadRexFile({ wsUrl: dataWsUrl, ticket: meta.ticket });
       const url = URL.createObjectURL(blob);
@@ -116,7 +232,7 @@ export function FileExplorerDrawer({
     }
   };
 
-  const entries = (listing?.entries ?? []).slice().sort((a, b) => {
+  const entries = (listing?.entries ?? []).filter((entry) => showDotfiles || !entry.name.startsWith('.')).sort((a, b) => {
     const aDir = a.file ? 1 : 0;
     const bDir = b.file ? 1 : 0;
     if (aDir !== bDir) return aDir - bDir;
@@ -137,7 +253,7 @@ export function FileExplorerDrawer({
           <Folder size={16} />
           <span>Remote Files ({hostId})</span>
         </div>
-        <button type="button" className="icon-btn" onClick={onClose} aria-label="Close files">
+        <button ref={closeButtonRef} type="button" className="icon-btn" onClick={onClose} aria-label="Close files">
           <X size={16} />
         </button>
       </header>
@@ -160,12 +276,26 @@ export function FileExplorerDrawer({
             Go
           </button>
         </form>
-        <div className="drawer-subactions">
+        <div className="drawer-subactions file-toolbar-actions">
           <button type="button" className="btn-sm" onClick={goParent}>
             Up
           </button>
           <button type="button" className="btn-sm" onClick={() => void loadDir(cwd)}>
             <RefreshCw size={12} /> Refresh
+          </button>
+          {initialCwd && (
+            <button type="button" className="btn-sm" disabled={initialCwd === listing?.path} onClick={() => void loadDir(initialCwd)}>
+              Pane CWD
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn-sm"
+            aria-pressed={showDotfiles}
+            data-testid="files-toggle-dotfiles"
+            onClick={() => setShowDotfiles((show) => !show)}
+          >
+            Dotfiles
           </button>
           <label className="btn-sm btn-primary upload-label">
             <Upload size={12} /> Upload
@@ -174,11 +304,26 @@ export function FileExplorerDrawer({
         </div>
       </div>
       <div className="drawer-body">
+        {preview && (
+          <section className="file-preview-panel" data-testid="file-preview-panel" aria-label={'Preview ' + preview.name}>
+            <div className="file-preview-header">
+              <strong>{preview.name}</strong>
+              <button type="button" className="icon-btn" onClick={clearPreview} aria-label="Close preview">
+                <X size={14} />
+              </button>
+            </div>
+            {preview.kind === 'loading' && <p role="status">Loading preview…</p>}
+            {preview.kind === 'text' && (preview.text ? <pre>{preview.text}</pre> : <p>Empty file.</p>)}
+            {preview.kind === 'binary' && <p>Binary file — download to view</p>}
+            {preview.kind === 'error' && <p role="status">{preview.message}</p>}
+          </section>
+        )}
         {loading && <div className="status-banner">Loading directory...</div>}
         {error && <div className="error-banner">{error}</div>}
         {statusMsg && <div className="status-banner">{statusMsg}</div>}
         {entries.map((entry) => {
           const isFile = Boolean(entry.file);
+          const size = typeof entry.file === 'object' ? entry.file?.size : undefined;
           return (
             <div key={entry.name} className="file-row">
               <button
@@ -186,14 +331,35 @@ export function FileExplorerDrawer({
                 className="file-name-btn"
                 onClick={() => {
                   if (!isFile && listing) {
-                    const next = listing.path === '/' ? `/${entry.name}` : `${listing.path}/${entry.name}`;
-                    void loadDir(next);
+                    void loadDir(joinPath(listing.path, entry.name));
                   }
                 }}
               >
                 {isFile ? <FileText size={14} /> : <Folder size={14} className="folder-ico" />}
                 <span>{entry.name}</span>
               </button>
+              {size !== undefined && <span className="file-size">{formatFileSize(size)}</span>}
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={'Insert path ' + entry.name}
+                title={'Insert path ' + entry.name}
+                onClick={() => void insertPath(entry.name)}
+              >
+                <ClipboardPaste size={13} />
+              </button>
+              {isFile && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={'Preview ' + entry.name}
+                  title={'Preview ' + entry.name}
+                  disabled={loading}
+                  onClick={() => void previewFile(entry.name, size)}
+                >
+                  <Eye size={13} />
+                </button>
+              )}
               {isFile && (
                 <button
                   type="button"

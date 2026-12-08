@@ -41,6 +41,8 @@ type Config struct {
 	SSH               AuthSSHConfig
 	RexAppName        string
 	RexVersion        string
+	RexCommit         string
+	RexBuildTime      string
 }
 
 type CLIOverrides struct {
@@ -57,6 +59,8 @@ func FromEnv(cli *CLIOverrides) (Config, error) {
 		ProxySecret:   strings.TrimSpace(os.Getenv("PROXY_AUTH_SECRET")),
 		RexAppName:    version.AppName,
 		RexVersion:    version.AppVersion,
+		RexCommit:     version.ShortCommit(),
+		RexBuildTime:  version.BuildTime,
 	}
 
 	if rawPort := strings.TrimSpace(os.Getenv("PORT")); rawPort != "" {

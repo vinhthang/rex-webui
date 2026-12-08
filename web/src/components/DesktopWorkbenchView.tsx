@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   Bell,
@@ -13,15 +13,22 @@ import {
   Plus,
   RotateCcw,
   Rows2,
+  Search,
   Server,
   Terminal as TerminalIcon,
 } from 'lucide-react';
-import { AgentInboxDrawer } from './AgentInboxDrawer';
-import { DiagnosticsDrawer } from './DiagnosticsDrawer';
+import { AgentInboxDrawer, type InboxNotificationToggle } from './AgentInboxDrawer';
+import { CommandPalette, type CommandGroup } from './CommandPalette';
+import { DiagnosticsDrawer, type ServerInfo } from './DiagnosticsDrawer';
+import { EmptySessionCard } from './EmptySessionCard';
 import { FileExplorerDrawer } from './FileExplorerDrawer';
+import { InstallAppButton, InstallAppModal } from './InstallAppModal';
 import { MobileKeybar } from './MobileKeybar';
+import { SessionDeleteControl } from './SessionDeleteControl';
 import { SplitStage } from './SplitStage';
+import { usePwaInstall } from '../hooks/usePwaInstall';
 import type { RexControlClient } from '../protocol/controlClient';
+import { isCommandPaletteShortcut } from '../protocol/keyMapper';
 import type { OwnershipMode } from '../protocol/ownership';
 import type { selectTrustedResumeCommand } from '../protocol/paneMetadata';
 import type { SnapshotWasmCodec } from '../protocol/snapshotWasm';
@@ -42,9 +49,13 @@ export interface DesktopWorkbenchViewProps {
   onSelectHost: (hostId: string) => void;
   activeHost: HostSummary | undefined;
   sessions: SessionSummary[];
+  sessionsReady: boolean;
   activeSessionId: string | null;
+  activeSessionLabel: string;
   onSwitchSession: (sessionId: string) => Promise<void>;
+  onOpenHostSession: (hostId: string, sessionId: string) => void;
   onCreateSession: (label?: string) => Promise<boolean>;
+  onDestroySession: (targetSessionId?: string, targetHostId?: string) => Promise<void>;
   sessionView: SessionView | null;
   activeWindow: WindowView | undefined;
   activeBlockIds: string[];
@@ -69,12 +80,14 @@ export interface DesktopWorkbenchViewProps {
   filesOpen: boolean;
   diagnosticsOpen: boolean;
   diagEvents: DiagnosticEvent[];
+  serverInfo?: ServerInfo | null;
   onToggleDrawer: (target: 'inbox' | 'files' | 'diagnostics') => void;
   onCloseInbox: () => void;
   onCloseFiles: () => void;
   onCloseDiagnostics: () => void;
   onClearDiagEvents: () => void;
   onJumpAttention: (hostId: string, sessionId: string, blockId: string) => void;
+  notificationToggle: InboxNotificationToggle;
   onNewWindow: () => Promise<void>;
   onFocusWindow: (windowId: string) => Promise<void>;
   onCloseWindow: (windowId: string) => Promise<void>;
@@ -109,9 +122,13 @@ export function DesktopWorkbenchView({
   onSelectHost,
   activeHost,
   sessions,
+  sessionsReady,
   activeSessionId,
+  activeSessionLabel,
   onSwitchSession,
+  onOpenHostSession,
   onCreateSession,
+  onDestroySession,
   sessionView,
   activeWindow,
   activeBlockIds,
@@ -136,12 +153,14 @@ export function DesktopWorkbenchView({
   filesOpen,
   diagnosticsOpen,
   diagEvents,
+  serverInfo,
   onToggleDrawer,
   onCloseInbox,
   onCloseFiles,
   onCloseDiagnostics,
   onClearDiagEvents,
   onJumpAttention,
+  notificationToggle,
   onNewWindow,
   onFocusWindow,
   onCloseWindow,
@@ -165,6 +184,70 @@ export function DesktopWorkbenchView({
   const [showNewSessionInput, setShowNewSessionInput] = useState(false);
   const [editingWindowId, setEditingWindowId] = useState<string | null>(null);
   const [draftWindowLabel, setDraftWindowLabel] = useState('');
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const install = usePwaInstall();
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || !isCommandPaletteShortcut(event)) return;
+      event.preventDefault();
+      if (!event.repeat) setPaletteOpen((open) => !open);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const paletteGroups: CommandGroup[] = paletteOpen ? [
+    {
+      label: 'Fleet Hosts',
+      commands: hosts.map((host) => ({
+        id: JSON.stringify(['host', host.id]),
+        label: host.label || host.id,
+        detail: host.status,
+        keywords: host.id,
+        run: () => onSelectHost(host.id),
+      })),
+    },
+    {
+      label: 'Host Sessions',
+      commands: hosts.flatMap((host) => {
+        const hostSessions = host.id === selectedHostId && sessionsReady ? sessions : host.sessions ?? [];
+        return hostSessions.map((session) => ({
+          id: JSON.stringify(['session', host.id, session.session_id]),
+          label: session.label || session.session_id,
+          detail: host.label || host.id,
+          keywords: `${host.id} ${session.session_id}`,
+          run: () => onOpenHostSession(host.id, session.session_id),
+        }));
+      }),
+    },
+    {
+      label: 'Agent Alerts',
+      commands: mergedAttention.map((item) => ({
+        id: JSON.stringify(['alert', item.key]),
+        label: item.msg || item.title || item.app || 'Agent',
+        detail: `${item.host_label || item.host_id} · ${item.state}`,
+        keywords: [item.app, item.title, item.host_id].filter(Boolean).join(' '),
+        run: () => onJumpAttention(item.host_id, item.session_id, item.block_id),
+      })),
+    },
+    {
+      label: 'Workbench Actions',
+      commands: [
+        { id: 'split-h', label: 'Split Horizontal', run: () => void onSplit('horizontal') },
+        { id: 'split-v', label: 'Split Vertical', run: () => void onSplit('vertical') },
+        { id: 'new-window', label: 'New Window', run: () => void onNewWindow() },
+        { id: 'new-session', label: 'New Session', run: () => void onCreateSession() },
+        { id: 'view-only', label: 'Toggle View-Only', run: onToggleViewOnly },
+        { id: 'files', label: 'Toggle Files', run: () => onToggleDrawer('files') },
+        { id: 'inbox', label: 'Toggle Inbox', run: () => onToggleDrawer('inbox') },
+        { id: 'diagnostics', label: 'Toggle Diagnostics', run: () => onToggleDrawer('diagnostics') },
+        { id: 'zoom', label: 'Zoom Pane', run: () => void onZoom() },
+        { id: 'undo-close', label: 'Undo Last Close', run: () => void onUndoClose() },
+        ...(!install.isInstalled ? [{ id: 'install-app', label: 'Install Rex App', run: install.requestInstall }] : []),
+      ],
+    },
+  ] : [];
 
   const handleCreateSession = async () => {
     const created = await onCreateSession(newSessionName);
@@ -219,6 +302,20 @@ export function DesktopWorkbenchView({
         </div>
 
         <div className="topbar-actions">
+          <InstallAppButton install={install} />
+          <button
+            type="button"
+            className="btn-sm"
+            data-testid="command-palette-toggle"
+            aria-label="Open Command Palette"
+            aria-haspopup="dialog"
+            aria-expanded={paletteOpen}
+            aria-keyshortcuts="Meta+K Control+Shift+K Control+Shift+P"
+            title="Command Palette (⌘K, Ctrl+Shift+K, Ctrl+Shift+P)"
+            onClick={() => setPaletteOpen(true)}
+          >
+            <Search size={13} /> <kbd>⌘K</kbd>
+          </button>
           <button type="button" className="btn-sm" onClick={() => void onNewWindow()} title="New tab window">
             <Plus size={13} /> Win
           </button>
@@ -368,15 +465,21 @@ export function DesktopWorkbenchView({
                 </form>
               )}
               {sessions.map((s) => (
-                <button
-                  key={s.session_id}
-                  type="button"
-                  data-testid={`session-item-${s.label || s.session_id}`}
-                  className={`nav-item ${activeSessionId === s.session_id ? 'active' : ''}`}
-                  onClick={() => void onSwitchSession(s.session_id)}
-                >
-                  <span className="nav-label">{s.label || s.session_id.slice(0, 14)}</span>
-                </button>
+                <div key={`${selectedHostId}/${s.session_id}`} className="session-row">
+                  <button
+                    type="button"
+                    data-testid={`session-item-${s.label || s.session_id}`}
+                    className={`nav-item ${activeSessionId === s.session_id ? 'active' : ''}`}
+                    onClick={() => void onSwitchSession(s.session_id)}
+                  >
+                    <span className="nav-label">{s.label || s.session_id.slice(0, 14)}</span>
+                  </button>
+                  <SessionDeleteControl
+                    sessionId={s.session_id}
+                    label={s.label || s.session_id}
+                    onDelete={() => void onDestroySession(s.session_id)}
+                  />
+                </div>
               ))}
             </div>
           </aside>
@@ -489,6 +592,19 @@ export function DesktopWorkbenchView({
               onRenameBlock={(bid, nextLabel) => void onRenameBlock(bid, nextLabel)}
               onError={onError}
             />
+          ) : wasm && activeSessionId && sessionView?.session_id === activeSessionId && !activeWindow ? (
+            <EmptySessionCard
+              label={activeSessionLabel}
+              onNewWindow={onNewWindow}
+              onDestroySession={onDestroySession}
+            />
+          ) : wasm && sessionsReady && controlStatus === 'open' && !activeSessionId && sessions.length === 0 ? (
+            <div className="empty-session-card" data-testid="no-sessions-state">
+              <p>No sessions on this host.</p>
+              <button type="button" className="btn-sm btn-primary" onClick={() => void onCreateSession()}>
+                + Create Session
+              </button>
+            </div>
           ) : (
             <div className="empty-stage">
               {wasm ? 'Connecting to Rex host...' : 'Initializing Ghostty snapshot WASM codec...'}
@@ -518,12 +634,14 @@ export function DesktopWorkbenchView({
           items={mergedAttention}
           onClose={onCloseInbox}
           onJump={onJumpAttention}
+          notificationToggle={notificationToggle}
         />
         <FileExplorerDrawer
           open={filesOpen}
           hostId={selectedHostId}
           sessionId={activeSessionId}
           blockId={focusedBlockId}
+          initialCwd={focusedBlockId ? paneMetaByBlock[focusedBlockId]?.cwd : undefined}
           control={controlClient}
           onClose={onCloseFiles}
         />
@@ -536,11 +654,14 @@ export function DesktopWorkbenchView({
           apiRevision={activeHost?.api_revision}
           ownershipMode={ownershipMode}
           wasmReady={Boolean(wasm)}
+          serverInfo={serverInfo}
           events={diagEvents}
           onClear={onClearDiagEvents}
           onClose={onCloseDiagnostics}
         />
       </div>
+      {paletteOpen && <CommandPalette groups={paletteGroups} onClose={() => setPaletteOpen(false)} />}
+      <InstallAppModal install={install} />
     </div>
   );
 }

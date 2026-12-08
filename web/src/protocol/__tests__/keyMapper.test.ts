@@ -224,4 +224,20 @@ describe('keyMapper', () => {
     expect(cleanPasteText('first\r\nsecond\rthird\t\n')).toBe('first\nsecond\nthird\t\n');
     expect(cleanPasteText('safe\x1b[201~evil\x00\x7f\x9b\u202etext')).toBe('safe[201~eviltext');
   });
+
+  it.each([
+    { metaKey: true, key: 'k', code: 'KeyK' },
+    { metaKey: true, key: 'p', code: 'KeyP' },
+    { ctrlKey: true, shiftKey: true, key: 'K', code: 'KeyK' },
+    { ctrlKey: true, shiftKey: true, key: 'P', code: 'KeyP' },
+  ])('leaves palette shortcut %j available to the workbench', (event) => {
+    expect(mapKeyboardEventToClientKey(keyEv(event), { hasSelection: false })).toEqual({ kind: 'browser' });
+  });
+
+  it('keeps bare Ctrl+K available to Readline', () => {
+    expect(mapKeyboardEventToClientKey(
+      keyEv({ ctrlKey: true, shiftKey: false, metaKey: false, key: 'k', code: 'KeyK' }),
+      { hasSelection: false },
+    )).toEqual({ kind: 'client_key', payload: expect.objectContaining({ key: 'key_k', mods: 'ctrl' }) });
+  });
 });

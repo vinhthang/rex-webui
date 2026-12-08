@@ -12,9 +12,13 @@ import {
   X,
 } from 'lucide-react';
 import type { LayerView, WindowView } from '../protocol/types';
+import { SessionDeleteControl } from './SessionDeleteControl';
 
 export interface MobileActionSheetProps {
   open: boolean;
+  activeSessionId: string | null;
+  activeSessionLabel: string;
+  onDestroySession: (sessionId: string) => void;
   windows: WindowView[];
   activeWindow?: WindowView;
   stashedLayers: LayerView[];
@@ -39,6 +43,9 @@ export interface MobileActionSheetProps {
 
 export function MobileActionSheet({
   open,
+  activeSessionId,
+  activeSessionLabel,
+  onDestroySession,
   windows,
   activeWindow,
   stashedLayers,
@@ -75,6 +82,23 @@ export function MobileActionSheet({
             <X size={16} />
           </button>
         </div>
+
+        {activeSessionId && (
+          <div className="mobile-sheet-section">
+            <div className="mobile-sheet-label">
+              <span>{activeSessionLabel}</span>
+              <SessionDeleteControl
+                key={activeSessionId}
+                sessionId={activeSessionId}
+                label={activeSessionLabel}
+                onDelete={() => {
+                  onDestroySession(activeSessionId);
+                  onClose();
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         <div className="mobile-sheet-section">
           <div className="mobile-sheet-label">

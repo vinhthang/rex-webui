@@ -87,7 +87,7 @@ export interface SessionView {
 export interface DirEntry {
   name: string;
   symlink?: boolean;
-  file?: boolean;
+  file?: boolean | { size?: number; mtime?: string | number };
 }
 
 export interface ListDirResult {

@@ -45,7 +45,7 @@ describe('RexControlClient', () => {
     await vi.waitFor(() => expect(ws.sent).toHaveLength(1));
 
     const hello = JSON.parse(ws.sent[0]);
-    expect(hello).toMatchObject({ type: 'hello', api_revision: 31, client: { version: '0.5.0' } });
+    expect(hello).toMatchObject({ type: 'hello', api_revision: 31, client: { version: '0.6.0' } });
     expect(ws.protocols).toBe('rex.control.v1');
 
     ws.emitServer({
