@@ -649,3 +649,115 @@ func TestHubPrunesStaleSessionAttentionAndResetsBackoffOnReconnect(t *testing.T)
 	}
 	t.Fatalf("did not complete reconnect in time (connNum=%d): %+v", connNum.Load(), h.Snapshot())
 }
+
+func TestHubPrunesAttentionOnBlockClosedAndSameSessionReconnect(t *testing.T) {
+	var connNum atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rex.control.v1"}})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		n := connNum.Add(1)
+
+		var hello map[string]any
+		if err := wsjson.Read(r.Context(), conn, &hello); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{"type": "welcome", "api_revision": 31})
+
+		var req struct {
+			ID     string `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := wsjson.Read(r.Context(), conn, &req); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{
+			"type":    "response",
+			"id":      req.ID,
+			"seq":     0,
+			"payload": map[string]any{"sessions": []map[string]any{{"session_id": "session:1", "label": "work"}}},
+		})
+
+		if n == 1 {
+			emitStatus := func(seq int, blockID, msg string) {
+				_ = wsjson.Write(r.Context(), conn, map[string]any{
+					"type": "event",
+					"seq":  seq,
+					"payload": map[string]any{
+						"type": "session_event",
+						"payload": map[string]any{
+							"session_id": "session:1",
+							"event": map[string]any{
+								"type": "block_event",
+								"payload": map[string]any{
+									"block_id": blockID,
+									"name":     "program_status_changed",
+									"payload": map[string]any{
+										"id":     "rec-1",
+										"record": map[string]any{"state": "done", "app": "bash", "msg": msg},
+									},
+								},
+							},
+						},
+					},
+				})
+			}
+			emitStatus(1, "block:a", "first")
+			emitStatus(2, "block:b", "second")
+			_ = wsjson.Write(r.Context(), conn, map[string]any{
+				"type": "event",
+				"seq":  3,
+				"payload": map[string]any{
+					"type": "session_event",
+					"payload": map[string]any{
+						"session_id": "session:1",
+						"event": map[string]any{
+							"type":    "block_closed",
+							"payload": map[string]any{"block_id": "block:a"},
+						},
+					},
+				},
+			})
+			// Close connection after a brief pause so reconnect clears surviving-session block:b
+			time.Sleep(150 * time.Millisecond)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	dialer := func(ctx context.Context, _ config.HostSpec) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	}
+
+	h := hub.New([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, dialer)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	go h.Run(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	sawBlockAPruned := false
+	for time.Now().Before(deadline) {
+		snap := h.Snapshot()
+		if connNum.Load() == 1 && len(snap.Attention) == 1 && snap.Attention[0].BlockID == "block:b" {
+			sawBlockAPruned = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !sawBlockAPruned {
+		t.Fatalf("expected block_closed to prune block:a while keeping block:b, got %+v", h.Snapshot().Attention)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := h.Snapshot()
+		if connNum.Load() >= 2 && snap.Hosts[0].Status == "online" && len(snap.Attention) == 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected reconnect session.attach_all on surviving session:1 to clear stale block:b attention, got %+v", h.Snapshot().Attention)
+}
