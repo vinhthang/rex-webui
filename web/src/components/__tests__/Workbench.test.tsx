@@ -1416,4 +1416,348 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       globalThis.WebSocket = origWs;
     }
   });
+
+  it('bootstraps session and re-claims block ownership when initial /control handshake fails and auto-retry succeeds', async () => {
+    const origWidth = window.innerWidth;
+    const origFetch = globalThis.fetch;
+    const origWs = globalThis.WebSocket;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/hosts')) {
+        return new Response(
+          JSON.stringify({
+            hosts: [{ id: 'arm10', label: 'arm10', status: 'online', session_count: 1, sessions: [{ session_id: 's:retry', label: 'main' }] }],
+            attention: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm')), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    let ctrlAttempt = 0;
+    const ownCalls: string[][] = [];
+
+    class RetryDesktopWs {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      readyState = 1;
+      url: string;
+      constructor(url: string) {
+        this.url = url;
+        if (url.endsWith('/control')) {
+          ctrlAttempt++;
+          const attempt = ctrlAttempt;
+          queueMicrotask(() => {
+            if (attempt === 1) {
+              this.readyState = 3;
+              this.onclose?.({ code: 1006, reason: 'initial drop' });
+              return;
+            }
+            this.onopen?.();
+            this.onmessage?.({ data: JSON.stringify({ type: 'welcome', api_revision: 31, client: { client_id: 'c:retry' } }) });
+          });
+        } else {
+          queueMicrotask(() => this.onopen?.());
+        }
+      }
+      send(raw: string) {
+        if (typeof raw !== 'string') return;
+        const msg = JSON.parse(raw);
+        if (msg.method === 'session.bootstrap') {
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                seq: 1,
+                payload: {
+                  client_id: 'c:retry',
+                  attach_all: { sessions: [{ session_id: 's:retry', label: 'main' }] },
+                  selected_session: {
+                    session: { session_id: 's:retry', label: 'main' },
+                    view: {
+                      revision: 1,
+                      session_id: 's:retry',
+                      label: 'main',
+                      active_window_id: 'win:1',
+                      windows: [
+                        {
+                          window_id: 'win:1',
+                          label: 'w1',
+                          focused_block_id: 'b:retry',
+                          layers: [{ layer_id: 'l:1', kind: 'tiled', bounds: [0, 0, 1, 1], layout: { rect: [0, 0, 1, 1], block_id: 'b:retry' }, blocks: [{ block_id: 'b:retry' }] }],
+                        },
+                      ],
+                    },
+                  },
+                },
+              }),
+            }),
+          );
+          return;
+        }
+        if (msg.method === 'session.own_block') {
+          ownCalls.push(msg.payload?.block_ids ?? []);
+        }
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ type: 'response', id: msg.id, seq: 2, payload: { records: [], ports: [] } }) }),
+        );
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = RetryDesktopWs as unknown as typeof WebSocket;
+
+    try {
+      const { unmount } = render(<App />);
+      await vi.waitFor(() => expect(screen.getByTestId('terminal-pane-b:retry')).toBeInTheDocument(), { timeout: 2500 });
+      expect(screen.getByTestId('active-host-badge')).toHaveTextContent('arm10 · open');
+      await vi.waitFor(() => expect(ownCalls.length).toBeGreaterThanOrEqual(1));
+      unmount();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origWidth });
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWs;
+    }
+  });
+
+  it('surfaces Switch session RPC errors in errorBanner when interactive switchSession fails', async () => {
+    const origWidth = window.innerWidth;
+    const origFetch = globalThis.fetch;
+    const origWs = globalThis.WebSocket;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/hosts')) {
+        return new Response(
+          JSON.stringify({
+            hosts: [{ id: 'arm10', label: 'arm10', status: 'online', session_count: 2, sessions: [{ session_id: 's:1', label: 'main' }, { session_id: 's:stale', label: 'gone' }] }],
+            attention: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm')), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    class StaleSwitchWs {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      readyState = 1;
+      constructor(url: string) {
+        queueMicrotask(() => {
+          this.onopen?.();
+          if (url.endsWith('/control')) {
+            this.onmessage?.({ data: JSON.stringify({ type: 'welcome', api_revision: 31, client: { client_id: 'c:1' } }) });
+          }
+        });
+      }
+      send(raw: string) {
+        if (typeof raw !== 'string') return;
+        const msg = JSON.parse(raw);
+        if (msg.method === 'session.bootstrap') {
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                seq: 1,
+                payload: {
+                  client_id: 'c:1',
+                  attach_all: { sessions: [{ session_id: 's:1', label: 'main' }, { session_id: 's:stale', label: 'gone' }] },
+                  selected_session: {
+                    session: { session_id: 's:1', label: 'main' },
+                    view: {
+                      revision: 1,
+                      session_id: 's:1',
+                      label: 'main',
+                      active_window_id: 'win:1',
+                      windows: [{ window_id: 'win:1', label: 'w1', focused_block_id: 'b:1', layers: [{ layer_id: 'l:1', kind: 'tiled', bounds: [0, 0, 1, 1], layout: { rect: [0, 0, 1, 1], block_id: 'b:1' }, blocks: [{ block_id: 'b:1' }] }] }],
+                    },
+                  },
+                },
+              }),
+            }),
+          );
+          return;
+        }
+        if (msg.method === 'session.attach' && msg.payload?.session_id === 's:stale') {
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                seq: 2,
+                error: { code: 'not_found', message: 'session gone' },
+              }),
+            }),
+          );
+          return;
+        }
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ type: 'response', id: msg.id, seq: 3, payload: { records: [], ports: [] } }) }),
+        );
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = StaleSwitchWs as unknown as typeof WebSocket;
+
+    try {
+      const { container, unmount } = render(<App />);
+      await vi.waitFor(() => expect(screen.getByTestId('terminal-pane-b:1')).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId('session-item-gone'));
+      await vi.waitFor(() => {
+        expect(container.querySelector('.error-banner')?.textContent).toMatch(/Switch session: not_found: session gone/i);
+      });
+      unmount();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origWidth });
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWs;
+    }
+  });
+
+  it('auto-refreshes mobile reader scrollback when cycling panes while reader view is open', async () => {
+    const origWidth = window.innerWidth;
+    const origFetch = globalThis.fetch;
+    const origWs = globalThis.WebSocket;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+    window.location.hash = '';
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/hosts')) {
+        return new Response(
+          JSON.stringify({
+            hosts: [{ id: 'arm10', label: 'arm10', status: 'online', session_count: 1, sessions: [{ session_id: 's:1', label: 'study' }] }],
+            attention: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm')), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    let focusedBid = 'b:1';
+    const makeTwoPaneView = () => ({
+      revision: 1,
+      session_id: 's:1',
+      label: 'study',
+      active_window_id: 'win:1',
+      windows: [
+        {
+          window_id: 'win:1',
+          label: 'w1',
+          focused_block_id: focusedBid,
+          layers: [
+            {
+              layer_id: 'l:1',
+              kind: 'tiled',
+              bounds: [0, 0, 1, 1],
+              layout: {
+                rect: [0, 0, 1, 1],
+                split: {
+                  split_id: 'sp:1',
+                  direction: 'horizontal',
+                  ratio: 0.5,
+                  before: { rect: [0, 0, 0.5, 1], block_id: 'b:1' },
+                  after: { rect: [0.5, 0, 0.5, 1], block_id: 'b:2' },
+                },
+              },
+              blocks: [{ block_id: 'b:1' }, { block_id: 'b:2' }],
+            },
+          ],
+        },
+      ],
+    });
+
+    class MobileReaderWs {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      readyState = 1;
+      constructor(url: string) {
+        queueMicrotask(() => {
+          this.onopen?.();
+          if (url.endsWith('/control')) {
+            this.onmessage?.({ data: JSON.stringify({ type: 'welcome', api_revision: 31, client: { client_id: 'c:1' } }) });
+          }
+        });
+      }
+      send(raw: string) {
+        if (typeof raw !== 'string') return;
+        const msg = JSON.parse(raw);
+        if (msg.method === 'session.bootstrap') {
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                seq: 1,
+                payload: {
+                  client_id: 'c:1',
+                  attach_all: { sessions: [{ session_id: 's:1', label: 'study' }] },
+                  selected_session: { session: { session_id: 's:1', label: 'study' }, view: makeTwoPaneView() },
+                },
+              }),
+            }),
+          );
+          return;
+        }
+        if (msg.method === 'session.focus_block') {
+          focusedBid = msg.payload?.block_id || focusedBid;
+        }
+        if (msg.method === 'session.view') {
+          queueMicrotask(() =>
+            this.onmessage?.({ data: JSON.stringify({ type: 'response', id: msg.id, seq: 2, payload: makeTwoPaneView() }) }),
+          );
+          return;
+        }
+        if (msg.method === 'com.superlogical.terminal.format' && msg.payload?.args?.format === 'text') {
+          const bid = msg.payload?.block_id;
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({ type: 'response', id: msg.id, seq: 3, payload: { content: `TEXT_FOR_${bid}`, eof: true } }),
+            }),
+          );
+          return;
+        }
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ type: 'response', id: msg.id, seq: 4, payload: { records: [], ports: [] } }) }),
+        );
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = MobileReaderWs as unknown as typeof WebSocket;
+
+    try {
+      const { unmount } = render(<App />);
+      await vi.waitFor(() => expect(screen.getByTestId('mobile-session-arm10-study')).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId('mobile-session-arm10-study'));
+      await vi.waitFor(() => expect(screen.getByTestId('mobile-reader-toggle')).toBeInTheDocument());
+
+      fireEvent.click(screen.getByTestId('mobile-reader-toggle'));
+      await vi.waitFor(() => expect(screen.getByTestId('mobile-reader-view')).toHaveTextContent('TEXT_FOR_b:1'));
+
+      fireEvent.click(screen.getByRole('button', { name: '1/2' }));
+      await vi.waitFor(() => expect(screen.getByTestId('mobile-reader-view')).toHaveTextContent('TEXT_FOR_b:2'));
+      unmount();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origWidth });
+      window.location.hash = '';
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWs;
+    }
+  });
 });

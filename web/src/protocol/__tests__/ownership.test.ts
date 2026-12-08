@@ -74,4 +74,21 @@ describe('Auto-Fit ownership vs optional View-Only lock', () => {
     expect(resize).toHaveBeenCalledWith('session:1', 'b:1', 80, 40, undefined, undefined);
     expect(resize).toHaveBeenCalledWith('session:1', 'b:2', 50, 40, undefined, undefined);
   });
+
+  it('clears cached ownership on reset() so subsequent syncViewport re-claims blocks after reconnect', async () => {
+    const own = vi.fn(async () => {});
+    const disown = vi.fn(async () => {});
+    const resize = vi.fn(async () => {});
+
+    const { OwnershipCoordinator } = await import('../ownership');
+    const coord = new OwnershipCoordinator({ own, disown, resize });
+
+    await coord.syncViewport('session:1', ['block:1'], 1440, false, 80, 24);
+    await coord.syncViewport('session:1', ['block:1'], 1440, false, 80, 24);
+    expect(own).toHaveBeenCalledTimes(1);
+
+    (coord as { reset: () => void }).reset();
+    await coord.syncViewport('session:1', ['block:1'], 1440, false, 80, 24);
+    expect(own).toHaveBeenCalledTimes(2);
+  });
 });

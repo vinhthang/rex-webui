@@ -327,10 +327,6 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) (bool,
 					Sessions []SessionSummary `json:"sessions"`
 				}
 				_ = json.Unmarshal(resp.Payload, &attachRes)
-				active := make(map[string]bool, len(attachRes.Sessions))
-				for _, s := range attachRes.Sessions {
-					active[s.SessionID] = true
-				}
 				h.mu.Lock()
 				st := h.hosts[spec.ID]
 				st.Status = "online"
@@ -341,7 +337,7 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) (bool,
 				st.SessionCount = len(attachRes.Sessions)
 				h.hosts[spec.ID] = st
 				for k, item := range h.attention {
-					if item.HostID == spec.ID && !active[item.SessionID] {
+					if item.HostID == spec.ID {
 						delete(h.attention, k)
 					}
 				}
@@ -418,76 +414,93 @@ func (h *Hub) handleEvent(spec config.HostSpec, rawPayload json.RawMessage) {
 				Payload json.RawMessage `json:"payload"`
 			} `json:"event"`
 		}
-		if json.Unmarshal(ev.Payload, &se) == nil && se.Event.Type == "block_event" {
-			var be struct {
-				BlockID     string `json:"block_id"`
-				CreatorName string `json:"creator_name"`
-				Name        string `json:"name"`
-				Payload     struct {
-					ID     string   `json:"id"`
-					IDs    []string `json:"ids"`
-					Reason string   `json:"reason"`
-					Record struct {
-						ID           string `json:"id"`
-						State        string `json:"state"`
-						Kind         string `json:"kind"`
-						App          string `json:"app"`
-						EffectiveApp string `json:"effective_app"`
-						Title        string `json:"title"`
-						Msg          string `json:"msg"`
-						UpdatedAt    string `json:"updated_at"`
-					} `json:"record"`
-				} `json:"payload"`
-			}
-			if json.Unmarshal(se.Event.Payload, &be) == nil {
-				key := spec.ID + "|" + be.BlockID + "|" + be.Payload.ID
-				switch be.Name {
-				case "program_status_changed":
-					r := be.Payload.Record
-					if r.State != "" {
-						app := r.EffectiveApp
-						if app == "" {
-							app = r.App
-						}
-						h.mu.Lock()
-						h.attention[key] = AttentionItem{
-							Key:       key,
-							HostID:    spec.ID,
-							HostLabel: spec.Label,
-							SessionID: se.SessionID,
-							BlockID:   be.BlockID,
-							State:     r.State,
-							Kind:      r.Kind,
-							App:       app,
-							Title:     r.Title,
-							Msg:       r.Msg,
-							UpdatedAt: r.UpdatedAt,
-						}
-						h.mu.Unlock()
-						changed = true
-					}
-				case "program_status_removed":
-					ids := make([]string, 0, 1+len(be.Payload.IDs))
-					if be.Payload.ID != "" {
-						ids = append(ids, be.Payload.ID)
-					}
-					for _, id := range be.Payload.IDs {
-						if id != "" {
-							ids = append(ids, id)
-						}
-					}
-					if len(ids) == 0 {
-						ids = append(ids, "")
-					}
+		if json.Unmarshal(ev.Payload, &se) == nil {
+			switch se.Event.Type {
+			case "block_closed":
+				var closed struct {
+					BlockID string `json:"block_id"`
+				}
+				if json.Unmarshal(se.Event.Payload, &closed) == nil && closed.BlockID != "" {
 					h.mu.Lock()
-					for _, id := range ids {
-						removeKey := spec.ID + "|" + be.BlockID + "|" + id
-						if _, exists := h.attention[removeKey]; exists {
-							delete(h.attention, removeKey)
+					for k, item := range h.attention {
+						if item.HostID == spec.ID && item.BlockID == closed.BlockID {
+							delete(h.attention, k)
 							changed = true
 						}
 					}
 					h.mu.Unlock()
+				}
+			case "block_event":
+				var be struct {
+					BlockID     string `json:"block_id"`
+					CreatorName string `json:"creator_name"`
+					Name        string `json:"name"`
+					Payload     struct {
+						ID     string   `json:"id"`
+						IDs    []string `json:"ids"`
+						Reason string   `json:"reason"`
+						Record struct {
+							ID           string `json:"id"`
+							State        string `json:"state"`
+							Kind         string `json:"kind"`
+							App          string `json:"app"`
+							EffectiveApp string `json:"effective_app"`
+							Title        string `json:"title"`
+							Msg          string `json:"msg"`
+							UpdatedAt    string `json:"updated_at"`
+						} `json:"record"`
+					} `json:"payload"`
+				}
+				if json.Unmarshal(se.Event.Payload, &be) == nil {
+					key := spec.ID + "|" + be.BlockID + "|" + be.Payload.ID
+					switch be.Name {
+					case "program_status_changed":
+						r := be.Payload.Record
+						if r.State != "" {
+							app := r.EffectiveApp
+							if app == "" {
+								app = r.App
+							}
+							h.mu.Lock()
+							h.attention[key] = AttentionItem{
+								Key:       key,
+								HostID:    spec.ID,
+								HostLabel: spec.Label,
+								SessionID: se.SessionID,
+								BlockID:   be.BlockID,
+								State:     r.State,
+								Kind:      r.Kind,
+								App:       app,
+								Title:     r.Title,
+								Msg:       r.Msg,
+								UpdatedAt: r.UpdatedAt,
+							}
+							h.mu.Unlock()
+							changed = true
+						}
+					case "program_status_removed":
+						ids := make([]string, 0, 1+len(be.Payload.IDs))
+						if be.Payload.ID != "" {
+							ids = append(ids, be.Payload.ID)
+						}
+						for _, id := range be.Payload.IDs {
+							if id != "" {
+								ids = append(ids, id)
+							}
+						}
+						if len(ids) == 0 {
+							ids = append(ids, "")
+						}
+						h.mu.Lock()
+						for _, id := range ids {
+							removeKey := spec.ID + "|" + be.BlockID + "|" + id
+							if _, exists := h.attention[removeKey]; exists {
+								delete(h.attention, removeKey)
+								changed = true
+							}
+						}
+						h.mu.Unlock()
+					}
 				}
 			}
 		}

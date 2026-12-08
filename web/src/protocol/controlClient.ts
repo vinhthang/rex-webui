@@ -36,6 +36,7 @@ export class RexControlClient {
   private reqCounter = 0;
   private reconnectToken: string | undefined;
   private hadWelcome = false;
+  private hasAttemptedConnect = false;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUs = false;
@@ -62,6 +63,8 @@ export class RexControlClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    const isRetryOrSubsequent = this.hasAttemptedConnect;
+    this.hasAttemptedConnect = true;
     this.closedByUs = false;
     this.onConnectionState?.(this.reconnectToken ? 'reconnecting' : 'connecting');
 
@@ -104,7 +107,7 @@ export class RexControlClient {
           return;
         }
         if (msg.type === 'welcome') {
-          const isReconnect = this.hadWelcome;
+          const shouldNotifyReconnect = this.hadWelcome || isRetryOrSubsequent;
           this.hadWelcome = true;
           this.reconnectAttempts = 0;
           this.reconnectToken = msg.client?.reconnect_token || this.reconnectToken;
@@ -115,7 +118,7 @@ export class RexControlClient {
           this.onConnectionState?.('open');
           this.startVisibilityProbe();
           resolve();
-          if (isReconnect) {
+          if (shouldNotifyReconnect) {
             this.onReconnect?.();
           }
           return;

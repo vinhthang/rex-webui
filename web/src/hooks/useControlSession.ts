@@ -122,6 +122,7 @@ export function useControlSession({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [viewOnlyLocked, setViewOnlyLocked] = useState(false);
   const [diagEvents, setDiagEvents] = useState<DiagnosticEvent[]>([]);
+  const [reconnectEpoch, setReconnectEpoch] = useState(0);
 
   const controlRef = useRef<RexControlClient | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
@@ -175,7 +176,7 @@ export function useControlSession({
     }
   }, []);
 
-  const switchSession = useCallback(
+  const attachAndFocusSession = useCallback(
     async (sid: string, targetBlockId?: string) => {
       const ctrl = controlRef.current;
       if (!ctrl) return;
@@ -224,6 +225,13 @@ export function useControlSession({
     [selectedHostId, updateActiveSessionId],
   );
 
+  const switchSession = useCallback(
+    async (sid: string, targetBlockId?: string) => {
+      await runControlAction('Switch session', () => attachAndFocusSession(sid, targetBlockId));
+    },
+    [attachAndFocusSession, runControlAction],
+  );
+
   // Connect WebSocket control channel whenever selectedHostId changes
   useEffect(() => {
     if (!selectedHostId) return;
@@ -231,6 +239,7 @@ export function useControlSession({
     controlRef.current = null;
     setControlClient(null);
     coordRef.current = null;
+    paneSizesRef.current = {};
     setSessions([]);
     updateActiveSessionId(null);
     setSessionView(null);
@@ -242,6 +251,49 @@ export function useControlSession({
     const ctrlUrl = `${wsBase}/api/hosts/${encodeURIComponent(selectedHostId)}/control`;
 
     let cancelled = false;
+    const bootstrapAndAttach = async (isReconnect: boolean) => {
+      if (isReconnect) {
+        coordRef.current?.reset();
+        setReconnectEpoch((n) => n + 1);
+      }
+      const boot = await ctrl.bootstrap();
+      if (cancelled) return;
+      const list = boot.attach_all?.sessions ?? [];
+      setSessions(list);
+
+      const jump = pendingJumpRef.current;
+      if (jump && jump.hostId === selectedHostId) {
+        pendingJumpRef.current = null;
+        if (jump.sessionId === '__create__') {
+          const created = await ctrl.createSession(jump.blockId || 'mobile');
+          const after = await ctrl.listSessions();
+          setSessions(after.sessions ?? []);
+          await attachAndFocusSession(created.session_id);
+        } else {
+          await attachAndFocusSession(jump.sessionId, jump.blockId);
+        }
+        return;
+      }
+
+      const curSid = activeSessionIdRef.current;
+      if (curSid && list.some((s) => s.session_id === curSid)) {
+        await attachAndFocusSession(curSid);
+        return;
+      }
+
+      if (boot.selected_session?.view) {
+        updateActiveSessionId(boot.selected_session.view.session_id);
+        setSessionView(boot.selected_session.view);
+      } else if (list.length > 0) {
+        await attachAndFocusSession(list[0].session_id);
+      } else {
+        const created = await ctrl.createSession('web-main');
+        const after = await ctrl.listSessions();
+        setSessions(after.sessions ?? []);
+        await attachAndFocusSession(created.session_id);
+      }
+    };
+
     const ctrl = new RexControlClient({
       url: ctrlUrl,
       onConnectionState: (st, reason) => {
@@ -254,21 +306,11 @@ export function useControlSession({
       },
       onReconnect: () => {
         if (cancelled) return;
-        void ctrl
-          .bootstrap()
-          .then(async (boot) => {
-            if (cancelled) return;
-            setSessions(boot.attach_all?.sessions ?? []);
-            const curSid = activeSessionIdRef.current;
-            if (curSid) {
-              await switchSession(curSid);
-            }
-          })
-          .catch((err) => {
-            if (!cancelled) {
-              setErrorBanner(`Reconnect ${selectedHostId}: ${(err as Error).message}`);
-            }
-          });
+        void bootstrapAndAttach(true).catch((err) => {
+          if (!cancelled) {
+            setErrorBanner(`Reconnect ${selectedHostId}: ${(err as Error).message}`);
+          }
+        });
       },
       onEvent: (evType, payload, seq) => {
         setDiagEvents((prev) => {
@@ -445,37 +487,7 @@ export function useControlSession({
 
     void ctrl
       .connect()
-      .then(() => ctrl.bootstrap())
-      .then(async (boot) => {
-        if (cancelled) return;
-        const list = boot.attach_all?.sessions ?? [];
-        setSessions(list);
-
-        const jump = pendingJumpRef.current;
-        if (jump && jump.hostId === selectedHostId) {
-          pendingJumpRef.current = null;
-          if (jump.sessionId === '__create__') {
-            const created = await ctrl.createSession(jump.blockId || 'mobile');
-            const after = await ctrl.listSessions();
-            setSessions(after.sessions ?? []);
-            await switchSession(created.session_id);
-          } else {
-            await switchSession(jump.sessionId, jump.blockId);
-          }
-          return;
-        }
-        if (boot.selected_session?.view) {
-          updateActiveSessionId(boot.selected_session.view.session_id);
-          setSessionView(boot.selected_session.view);
-        } else if (list.length > 0) {
-          await switchSession(list[0].session_id);
-        } else {
-          const created = await ctrl.createSession('web-main');
-          const after = await ctrl.listSessions();
-          setSessions(after.sessions ?? []);
-          await switchSession(created.session_id);
-        }
-      })
+      .then(() => bootstrapAndAttach(false))
       .catch((err) => {
         if (!cancelled) {
           setErrorBanner(`Host ${selectedHostId}: ${(err as Error).message}`);
@@ -487,7 +499,7 @@ export function useControlSession({
       setControlClient(null);
       ctrl.close();
     };
-  }, [selectedHostId, refreshView, switchSession, updateActiveSessionId]);
+  }, [selectedHostId, attachAndFocusSession, refreshView, updateActiveSessionId]);
 
   const activeWindow: WindowView | undefined = useMemo(() => {
     if (!sessionView?.windows?.length) return undefined;
@@ -519,7 +531,7 @@ export function useControlSession({
         paneSizesRef.current,
       )
       .catch(() => {});
-  }, [activeSessionId, sessionView?.session_id, activeBlockIds.join(','), viewportWidth, viewOnlyLocked, isMobile, mobileScreen]);
+  }, [activeSessionId, sessionView?.session_id, activeBlockIds.join(','), viewportWidth, viewOnlyLocked, isMobile, mobileScreen, reconnectEpoch]);
 
   const mergedAttention = useMemo(() => {
     const map = new Map<string, AttentionItem>();
@@ -568,14 +580,14 @@ export function useControlSession({
           const res = await controlRef.current!.createSession(label);
           const list = await controlRef.current!.listSessions();
           setSessions(list.sessions ?? []);
-          await switchSession(res.session_id);
+          await attachAndFocusSession(res.session_id);
         });
       } else {
         pendingJumpRef.current = { hostId, sessionId: '__create__', blockId: label };
         setSelectedHostId(hostId);
       }
     },
-    [navigateMobileTerminal, runControlAction, selectedHostId, setSelectedHostId, switchSession],
+    [attachAndFocusSession, navigateMobileTerminal, runControlAction, selectedHostId, setSelectedHostId],
   );
 
   const createSessionOnCurrentHost = useCallback(
@@ -587,12 +599,12 @@ export function useControlSession({
         const res = await ctrl.createSession(label?.trim() || undefined);
         const list = await ctrl.listSessions();
         setSessions(list.sessions ?? []);
-        await switchSession(res.session_id);
+        await attachAndFocusSession(res.session_id);
         created = true;
       });
       return created;
     },
-    [runControlAction, switchSession],
+    [attachAndFocusSession, runControlAction],
   );
 
   const jumpToAttention = useCallback(

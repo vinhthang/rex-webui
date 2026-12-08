@@ -399,4 +399,43 @@ describe('RexControlClient', () => {
     await expect(fmtP).resolves.toBe('part1-part2-part3');
     client.close();
   });
+
+  it('invokes onReconnect when initial connect() fails before welcome and a retry receives welcome', async () => {
+    vi.useFakeTimers();
+    try {
+      FakeWebSocket.instances = [];
+      const states: string[] = [];
+      let reconnectCount = 0;
+
+      const client = new RexControlClient({
+        url: 'ws://127.0.0.1:8767/api/hosts/arm10/control',
+        WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+        onConnectionState: (st) => states.push(st),
+        onReconnect: () => {
+          reconnectCount++;
+        },
+        reconnectBaseMs: 250,
+        reconnectMaxMs: 1000,
+      });
+
+      const p1 = client.connect();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      const ws1 = FakeWebSocket.instances[0];
+      ws1.close(1006, 'boot down');
+      await expect(p1).rejects.toThrow(/before welcome/i);
+      expect(states[states.length - 1]).toBe('reconnecting');
+
+      await vi.advanceTimersByTimeAsync(260);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      const ws2 = FakeWebSocket.instances[1];
+      ws2.emitServer({ type: 'welcome', api_revision: 31, client: { resumed: false, reconnect_token: 'tok-init' } });
+
+      expect(reconnectCount).toBe(1);
+      expect(states[states.length - 1]).toBe('open');
+      client.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
