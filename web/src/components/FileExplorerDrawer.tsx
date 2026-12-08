@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Download, FileText, Folder, RefreshCw, Upload, X } from 'lucide-react';
 import type { RexControlClient } from '../protocol/controlClient';
 import { downloadRexFile, uploadRexFileBatch } from '../protocol/bytesTransfer';
@@ -26,27 +26,41 @@ export function FileExplorerDrawer({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
 
   const loadDir = async (targetPath: string) => {
     if (!control || !sessionId || !blockId) return;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const res = await control.listDir(sessionId, blockId, targetPath);
+      if (seq !== reqSeqRef.current) return;
       setListing(res);
       setCwd(res.path);
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setError((err as Error).message);
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
+
+  useEffect(() => {
+    reqSeqRef.current++;
+    setListing(null);
+    setCwd('');
+    setError(null);
+    setStatusMsg(null);
+  }, [hostId, sessionId]);
 
   useEffect(() => {
     if (open && control && sessionId && blockId) {
       void loadDir('');
     }
-  }, [open, hostId, sessionId, blockId]);
+  }, [open, hostId, sessionId, blockId, control]);
 
   if (!open) return null;
 
@@ -67,7 +81,7 @@ export function FileExplorerDrawer({
       a.href = url;
       a.download = meta.name || name;
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       setStatusMsg(`Downloaded ${name} (${blob.size} B)`);
     } catch (err) {
       setError((err as Error).message);
