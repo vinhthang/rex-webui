@@ -60,7 +60,43 @@ describe('speechInput', () => {
 
     handle?.stop();
     expect(stop).toHaveBeenCalledTimes(1);
+    expect(instance.onresult).toBeNull();
+    expect(instance.onerror).toBeNull();
     instance.onend?.();
     expect(onEnd).toHaveBeenCalledTimes(1);
+    expect(instance.onend).toBeNull();
+  });
+
+  it('catches rec.start() errors, detaches handlers, and returns null cleanly', () => {
+    let instance: any = null;
+    class ThrowingSpeechRec {
+      continuous = false;
+      interimResults = false;
+      lang = '';
+      onresult: ((ev: any) => void) | null = null;
+      onerror: ((ev: any) => void) | null = null;
+      onend: (() => void) | null = null;
+      constructor() {
+        instance = this;
+      }
+      start() {
+        throw new Error('InvalidStateError');
+      }
+      stop() {}
+    }
+
+    const onError = vi.fn();
+    const handle = createSpeechDictation({
+      lang: 'en-US',
+      onTranscript: vi.fn(),
+      onError,
+      win: { SpeechRecognition: ThrowingSpeechRec } as unknown as Window,
+    });
+
+    expect(handle).toBeNull();
+    expect(onError).toHaveBeenCalledWith(expect.stringMatching(/InvalidStateError/i));
+    expect(instance.onresult).toBeNull();
+    expect(instance.onerror).toBeNull();
+    expect(instance.onend).toBeNull();
   });
 });

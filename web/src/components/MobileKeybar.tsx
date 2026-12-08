@@ -194,7 +194,9 @@ export function MobileKeybar({
       },
     });
     if (!handle) {
-      setVoiceError('Web Speech voice input is unavailable here — use your keyboard mic.');
+      if (!isSpeechRecognitionSupported()) {
+        setVoiceError('Web Speech voice input is unavailable here — use your keyboard mic.');
+      }
       return;
     }
     speechRef.current = handle;

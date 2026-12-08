@@ -776,4 +776,453 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       globalThis.WebSocket = origWs;
     }
   });
+
+  it('uses latest onResizeFit via ref on ResizeObserver and cancels mount rAF on unmount', () => {
+    const origRO = globalThis.ResizeObserver;
+    const origRAF = globalThis.requestAnimationFrame;
+    const origCAF = globalThis.cancelAnimationFrame;
+
+    let roCallback: ResizeObserverCallback | null = null;
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) {
+        roCallback = cb;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+
+    let nextId = 1;
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextId++;
+      rafQueue.set(id, cb);
+      return id;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      rafQueue.delete(id);
+    }) as typeof cancelAnimationFrame;
+
+    try {
+      const ctrl = makeMockControl();
+      const fnEarly = vi.fn();
+      const { unmount: unmountEarly } = render(
+        <TerminalPane
+          hostId="arm10"
+          sessionId="session:1"
+          blockId="block:raf"
+          focused={true}
+          ownershipMode="owner"
+          control={ctrl}
+          wasm={noopWasm}
+          onFocus={vi.fn()}
+          onResizeFit={fnEarly}
+        />,
+      );
+      fnEarly.mockClear();
+      unmountEarly();
+      for (const cb of Array.from(rafQueue.values())) cb(0);
+      expect(fnEarly).not.toHaveBeenCalled();
+
+      rafQueue.clear();
+      const fn1 = vi.fn();
+      const fn2 = vi.fn();
+      const { rerender, unmount } = render(
+        <TerminalPane
+          hostId="arm10"
+          sessionId="session:1"
+          blockId="block:ro"
+          focused={true}
+          ownershipMode="owner"
+          control={ctrl}
+          wasm={noopWasm}
+          onFocus={vi.fn()}
+          onResizeFit={fn1}
+        />,
+      );
+      for (const cb of Array.from(rafQueue.values())) cb(0);
+      fn1.mockClear();
+
+      rerender(
+        <TerminalPane
+          hostId="arm10"
+          sessionId="session:1"
+          blockId="block:ro"
+          focused={true}
+          ownershipMode="owner"
+          control={ctrl}
+          wasm={noopWasm}
+          onFocus={vi.fn()}
+          onResizeFit={fn2}
+        />,
+      );
+      roCallback?.([], {} as ResizeObserver);
+      expect(fn2).toHaveBeenCalled();
+      expect(fn1).not.toHaveBeenCalled();
+      unmount();
+    } finally {
+      globalThis.ResizeObserver = origRO;
+      globalThis.requestAnimationFrame = origRAF;
+      globalThis.cancelAnimationFrame = origCAF;
+    }
+  });
+
+  it('throttles split divider pointermove to animation frames and cleans up on pointercancel or unmount', () => {
+    const origRAF = globalThis.requestAnimationFrame;
+    const origCAF = globalThis.cancelAnimationFrame;
+    let nextId = 1;
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextId++;
+      rafQueue.set(id, cb);
+      return id;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      rafQueue.delete(id);
+    }) as typeof cancelAnimationFrame;
+
+    try {
+      const ctrl = makeMockControl();
+      const onResizeSplit = vi.fn();
+      const splitWin = {
+        window_id: 'win:1',
+        label: 'lab',
+        focused_block_id: 'block:1',
+        layers: [
+          {
+            layer_id: 'layer:t',
+            kind: 'tiled' as const,
+            bounds: [0, 0, 1, 1] as [number, number, number, number],
+            layout: {
+              rect: [0, 0, 1, 1] as [number, number, number, number],
+              split: {
+                direction: 'horizontal' as const,
+                ratio: 0.5,
+                before: { rect: [0, 0, 0.5, 1] as [number, number, number, number], block_id: 'block:1' },
+                after: { rect: [0.5, 0, 0.5, 1] as [number, number, number, number], block_id: 'block:2' },
+              },
+            },
+            blocks: [{ block_id: 'block:1' }, { block_id: 'block:2' }],
+          },
+        ],
+      };
+
+      const { unmount } = render(
+        <SplitStage
+          hostId="arm10"
+          sessionId="session:1"
+          windowView={splitWin}
+          ownershipMode="owner"
+          control={ctrl}
+          wasm={noopWasm}
+          onFocusBlock={vi.fn()}
+          onResizeFit={vi.fn()}
+          onResizeSplit={onResizeSplit}
+          onCloseBlock={vi.fn()}
+        />,
+      );
+
+      const sep = screen.getByRole('separator');
+      fireEvent.pointerDown(sep, { clientX: 500, clientY: 100 });
+      for (let i = 0; i < 5; i++) {
+        fireEvent(window, new MouseEvent('pointermove', { clientX: 400 + i * 10, clientY: 100 }));
+      }
+      for (const cb of Array.from(rafQueue.values())) {
+        rafQueue.clear();
+        cb(0);
+      }
+      expect(onResizeSplit).toHaveBeenCalledTimes(1);
+
+      // pointercancel must stop dragging
+      fireEvent(window, new Event('pointercancel'));
+      onResizeSplit.mockClear();
+      fireEvent(window, new MouseEvent('pointermove', { clientX: 300, clientY: 100 }));
+      for (const cb of Array.from(rafQueue.values())) cb(0);
+      expect(onResizeSplit).not.toHaveBeenCalled();
+
+      // unmount mid-drag must detach listeners and cancel pending rAF
+      fireEvent.pointerDown(sep, { clientX: 500, clientY: 100 });
+      fireEvent(window, new MouseEvent('pointermove', { clientX: 420, clientY: 100 }));
+      unmount();
+      fireEvent(window, new MouseEvent('pointermove', { clientX: 350, clientY: 100 }));
+      for (const cb of Array.from(rafQueue.values())) cb(0);
+      expect(onResizeSplit).not.toHaveBeenCalled();
+    } finally {
+      globalThis.requestAnimationFrame = origRAF;
+      globalThis.cancelAnimationFrame = origCAF;
+    }
+  });
+
+  it('preserves TerminalPane mount across zoom toggle without re-running dataConnect', () => {
+    const ctrl = makeMockControl();
+    const baseWin = {
+      window_id: 'win:1',
+      label: 'lab',
+      focused_block_id: 'block:1',
+      layers: [
+        {
+          layer_id: 'layer:t',
+          kind: 'tiled' as const,
+          bounds: [0, 0, 1, 1] as [number, number, number, number],
+          layout: {
+            rect: [0, 0, 1, 1] as [number, number, number, number],
+            split: {
+              direction: 'horizontal' as const,
+              ratio: 0.5,
+              before: { rect: [0, 0, 0.5, 1] as [number, number, number, number], block_id: 'block:1' },
+              after: { rect: [0.5, 0, 0.5, 1] as [number, number, number, number], block_id: 'block:2' },
+            },
+          },
+          blocks: [{ block_id: 'block:1' }, { block_id: 'block:2' }],
+        },
+      ],
+    };
+
+    const { rerender, unmount } = render(
+      <SplitStage
+        hostId="arm10"
+        sessionId="session:1"
+        windowView={baseWin}
+        ownershipMode="owner"
+        control={ctrl}
+        wasm={noopWasm}
+        onFocusBlock={vi.fn()}
+        onResizeFit={vi.fn()}
+        onResizeSplit={vi.fn()}
+        onCloseBlock={vi.fn()}
+      />,
+    );
+    expect(ctrl.dataConnect).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <SplitStage
+        hostId="arm10"
+        sessionId="session:1"
+        windowView={{ ...baseWin, zoomed_block_id: 'block:1' }}
+        ownershipMode="owner"
+        control={ctrl}
+        wasm={noopWasm}
+        onFocusBlock={vi.fn()}
+        onResizeFit={vi.fn()}
+        onResizeSplit={vi.fn()}
+        onCloseBlock={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('terminal-pane-block:1')).toBeVisible();
+    expect(screen.getByTestId('terminal-pane-block:2')).not.toBeVisible();
+    expect(ctrl.dataConnect).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <SplitStage
+        hostId="arm10"
+        sessionId="session:1"
+        windowView={baseWin}
+        ownershipMode="owner"
+        control={ctrl}
+        wasm={noopWasm}
+        onFocusBlock={vi.fn()}
+        onResizeFit={vi.fn()}
+        onResizeSplit={vi.fn()}
+        onCloseBlock={vi.fn()}
+      />,
+    );
+    expect(ctrl.dataConnect).toHaveBeenCalledTimes(2);
+    unmount();
+  });
+
+  it('surfaces rejected layout RPCs in errorBanner and prunes localAttention on block_closed and session_destroyed', async () => {
+    const origWidth = window.innerWidth;
+    const origFetch = globalThis.fetch;
+    const origWs = globalThis.WebSocket;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/hosts')) {
+        return new Response(
+          JSON.stringify({
+            hosts: [{ id: 'arm10', label: 'arm10', status: 'online', session_count: 1, sessions: [{ session_id: 'session:1', label: 'main' }] }],
+            attention: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm')), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const view1 = {
+      revision: 1,
+      session_id: 'session:1',
+      label: 'main',
+      active_window_id: 'win:1',
+      windows: [
+        {
+          window_id: 'win:1',
+          label: 'w1',
+          focused_block_id: 'block:1',
+          layers: [
+            {
+              layer_id: 'layer:t',
+              kind: 'tiled',
+              bounds: [0, 0, 1, 1],
+              layout: {
+                rect: [0, 0, 1, 1],
+                split: {
+                  direction: 'horizontal',
+                  ratio: 0.5,
+                  before: { rect: [0, 0, 0.5, 1], block_id: 'block:1' },
+                  after: { rect: [0.5, 0, 0.5, 1], block_id: 'block:2' },
+                },
+              },
+              blocks: [{ block_id: 'block:1' }, { block_id: 'block:2' }],
+            },
+          ],
+        },
+      ],
+    };
+
+    let activeWs: MockAppWs | null = null;
+    class MockAppWs {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      readyState = 1;
+      constructor(_url: string, _proto: string) {
+        activeWs = this;
+        queueMicrotask(() => {
+          this.onopen?.();
+          this.onmessage?.({ data: JSON.stringify({ type: 'welcome', api_revision: 31, client: { client_id: 'c:1' } }) });
+        });
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        if (msg.method === 'session.bootstrap') {
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                seq: 1,
+                payload: {
+                  client_id: 'c:1',
+                  attach_all: { sessions: [{ session_id: 'session:1', label: 'main' }] },
+                  selected_session: { session: { session_id: 'session:1', label: 'main' }, view: view1 },
+                },
+              }),
+            }),
+          );
+          return;
+        }
+        if (msg.method === 'session.new_split') {
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                seq: 2,
+                error: { code: 'limit_reached', message: 'quota exceeded' },
+              }),
+            }),
+          );
+          return;
+        }
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ type: 'response', id: msg.id, seq: 3, payload: { records: [], ports: [] } }) }),
+        );
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = MockAppWs as unknown as typeof WebSocket;
+
+    try {
+      const { container, unmount } = render(<App />);
+      await vi.waitFor(() => expect(screen.getByTestId('terminal-pane-block:1')).toBeInTheDocument());
+
+      // Trigger rejected split -> must populate error-banner without unhandled rejection
+      fireEvent.click(screen.getByTitle('Split horizontal'));
+      await vi.waitFor(() => {
+        const banner = container.querySelector('.error-banner');
+        expect(banner).not.toBeNull();
+        expect(banner?.textContent).toMatch(/quota exceeded/i);
+      });
+
+      // Emit OSC 7501 attention on block:2, then close block:2 -> attention must be pruned
+      activeWs?.onmessage?.({
+        data: JSON.stringify({
+          type: 'event',
+          seq: 10,
+          payload: {
+            type: 'session_event',
+            payload: {
+              session_id: 'session:1',
+              event: {
+                type: 'block_event',
+                payload: {
+                  block_id: 'block:2',
+                  name: 'program_status_changed',
+                  payload: { id: 'r2', record: { state: 'done', app: 'bash', msg: 'stale-block-alert' } },
+                },
+              },
+            },
+          },
+        }),
+      });
+      await vi.waitFor(() => expect(screen.getByTestId('inbox-toggle')).toHaveTextContent('1'));
+
+      activeWs?.onmessage?.({
+        data: JSON.stringify({
+          type: 'event',
+          seq: 11,
+          payload: {
+            type: 'session_event',
+            payload: {
+              session_id: 'session:1',
+              event: { type: 'block_closed', payload: { block_id: 'block:2' } },
+            },
+          },
+        }),
+      });
+      await vi.waitFor(() => expect(screen.getByTestId('inbox-toggle').querySelector('.badge')).toBeNull());
+
+      // Emit attention on block:1, then destroy session:1 -> attention must be pruned
+      activeWs?.onmessage?.({
+        data: JSON.stringify({
+          type: 'event',
+          seq: 12,
+          payload: {
+            type: 'session_event',
+            payload: {
+              session_id: 'session:1',
+              event: {
+                type: 'block_event',
+                payload: {
+                  block_id: 'block:1',
+                  name: 'program_status_changed',
+                  payload: { id: 'r1', record: { state: 'done', app: 'bash', msg: 'session-alert' } },
+                },
+              },
+            },
+          },
+        }),
+      });
+      await vi.waitFor(() => expect(screen.getByTestId('inbox-toggle')).toHaveTextContent('1'));
+
+      activeWs?.onmessage?.({
+        data: JSON.stringify({
+          type: 'event',
+          seq: 13,
+          payload: { type: 'session_destroyed', payload: { session_id: 'session:1' } },
+        }),
+      });
+      await vi.waitFor(() => expect(screen.getByTestId('inbox-toggle').querySelector('.badge')).toBeNull());
+      unmount();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origWidth });
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWs;
+    }
+  });
 });
