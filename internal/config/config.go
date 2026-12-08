@@ -26,22 +26,24 @@ type AuthSSHConfig struct {
 }
 
 type Config struct {
-	Port          int
-	ListenAddr    string
-	DevLocal      bool
-	ProxySecret   string
-	AllowedEmails []string
-	PublicBaseURL string
-	Hosts         []HostSpec
-	SSH           AuthSSHConfig
-	RexAppName    string
-	RexVersion    string
+	Port              int
+	ListenAddr        string
+	MetricsListenAddr string
+	DevLocal          bool
+	ProxySecret       string
+	AllowedEmails     []string
+	PublicBaseURL     string
+	Hosts             []HostSpec
+	SSH               AuthSSHConfig
+	RexAppName        string
+	RexVersion        string
 }
 
 type CLIOverrides struct {
-	Listen   string
-	DevLocal *bool
-	Hosts    []string
+	Listen        string
+	MetricsListen string
+	DevLocal      *bool
+	Hosts         []string
 }
 
 func FromEnv(cli *CLIOverrides) (Config, error) {
@@ -121,6 +123,31 @@ func FromEnv(cli *CLIOverrides) (Config, error) {
 		if len(cfg.AllowedEmails) == 0 {
 			return Config{}, errors.New("REX_WEBUI_ALLOWED_EMAILS is required outside --dev-local mode")
 		}
+		if cfg.PublicBaseURL == "" {
+			return Config{}, errors.New("PUBLIC_BASE_URL is required outside --dev-local mode")
+		}
+		pubU, pubErr := url.Parse(cfg.PublicBaseURL)
+		if pubErr != nil || (pubU.Scheme != "http" && pubU.Scheme != "https") || pubU.Host == "" {
+			return Config{}, fmt.Errorf("invalid PUBLIC_BASE_URL %q: must be an http(s) origin", cfg.PublicBaseURL)
+		}
+	}
+
+	cfg.MetricsListenAddr = strings.TrimSpace(os.Getenv("REX_WEBUI_METRICS_LISTEN"))
+	if cli != nil && strings.TrimSpace(cli.MetricsListen) != "" {
+		cfg.MetricsListenAddr = strings.TrimSpace(cli.MetricsListen)
+	}
+	if cfg.MetricsListenAddr != "" {
+		_, mPortStr, mErr := net.SplitHostPort(cfg.MetricsListenAddr)
+		if mErr != nil {
+			return Config{}, fmt.Errorf("invalid metrics listen address %q: %w", cfg.MetricsListenAddr, mErr)
+		}
+		mp, mpErr := strconv.Atoi(mPortStr)
+		if mpErr != nil || mp < 1 || mp > 65535 {
+			return Config{}, fmt.Errorf("invalid metrics listen port in %q", cfg.MetricsListenAddr)
+		}
+		if mp == 8080 {
+			return Config{}, errors.New("metrics listen port 8080 is forbidden per fleet port governance")
+		}
 	}
 
 	cfg.SSH = AuthSSHConfig{
@@ -141,11 +168,16 @@ func FromEnv(cli *CLIOverrides) (Config, error) {
 	if cli != nil && len(cli.Hosts) > 0 {
 		rawHosts = cli.Hosts
 	}
+	seenIDs := make(map[string]bool, len(rawHosts))
 	for _, spec := range rawHosts {
 		h, err := ParseHostSpec(spec)
 		if err != nil {
 			return Config{}, err
 		}
+		if seenIDs[h.ID] {
+			return Config{}, fmt.Errorf("duplicate host id %q", h.ID)
+		}
+		seenIDs[h.ID] = true
 		cfg.Hosts = append(cfg.Hosts, h)
 	}
 
@@ -158,13 +190,26 @@ func ParseHostSpec(raw string) (HostSpec, error) {
 		return HostSpec{}, fmt.Errorf("host spec must be id=endpoint, got %q", raw)
 	}
 	id := strings.TrimSpace(raw[:eq])
+	if id == "" || strings.ContainsAny(id, "/ \t\r\n") {
+		return HostSpec{}, fmt.Errorf("invalid host id %q", id)
+	}
 	endpoint := strings.TrimSpace(raw[eq+1:])
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return HostSpec{}, fmt.Errorf("invalid host endpoint %q: %w", endpoint, err)
 	}
 	switch u.Scheme {
-	case "ssh", "ssh-exec", "unix":
+	case "ssh", "ssh-exec":
+		if u.Host == "" || strings.HasPrefix(u.Hostname(), "-") || strings.HasPrefix(u.Host, "-") {
+			return HostSpec{}, fmt.Errorf("invalid ssh host in %q", endpoint)
+		}
+		if u.User != nil && strings.HasPrefix(u.User.Username(), "-") {
+			return HostSpec{}, fmt.Errorf("invalid ssh username in %q", endpoint)
+		}
+	case "unix":
+		if u.Path == "" {
+			return HostSpec{}, fmt.Errorf("unix endpoint requires path in %q", endpoint)
+		}
 	default:
 		return HostSpec{}, fmt.Errorf("unsupported endpoint scheme %q in %q", u.Scheme, endpoint)
 	}

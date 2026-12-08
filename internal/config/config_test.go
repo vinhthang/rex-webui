@@ -53,7 +53,17 @@ func TestProdRequiresProxySecretAndAllowedEmails(t *testing.T) {
 
 	// Valid non-dev with CLI override
 	t.Setenv("REX_WEBUI_ALLOWED_EMAILS", "thanghv@gmail.com")
+	t.Setenv("PUBLIC_BASE_URL", "")
 	devFalse := false
+	if _, err := config.FromEnv(&config.CLIOverrides{Listen: "127.0.0.1:8767", DevLocal: &devFalse}); err == nil {
+		t.Fatal("expected missing PUBLIC_BASE_URL in non-dev mode to fail")
+	}
+	t.Setenv("PUBLIC_BASE_URL", "rex.example.com")
+	if _, err := config.FromEnv(&config.CLIOverrides{Listen: "127.0.0.1:8767", DevLocal: &devFalse}); err == nil {
+		t.Fatal("expected scheme-less PUBLIC_BASE_URL to fail")
+	}
+
+	t.Setenv("PUBLIC_BASE_URL", "https://rex.example.com")
 	cfg, err := config.FromEnv(&config.CLIOverrides{Listen: "127.0.0.1:8767", DevLocal: &devFalse})
 	if err != nil || cfg.ListenAddr != "127.0.0.1:8767" {
 		t.Fatalf("unexpected err/listen: %v %+v", err, cfg)
@@ -75,5 +85,40 @@ func TestProdRequiresProxySecretAndAllowedEmails(t *testing.T) {
 	t.Setenv("PORT", "8767")
 	if _, err := config.FromEnv(&config.CLIOverrides{Listen: ":8080", DevLocal: &devFalse}); err == nil {
 		t.Fatal("expected CLI --listen :8080 to be rejected")
+	}
+}
+
+func TestHostAndMetricsValidation(t *testing.T) {
+	t.Setenv("REX_WEBUI_DEV_LOCAL", "true")
+	t.Setenv("REX_WEBUI_LISTEN", "127.0.0.1:8767")
+
+	for _, bad := range []string{
+		"arm10=unix:///tmp/a,arm10=unix:///tmp/b",
+		"   =unix:///tmp/a",
+		"bad/id=unix:///tmp/a",
+		"evil=ssh-exec://-oProxyCommand=id",
+		"evil2=ssh-exec://-bad@host",
+		"evil3=ssh://-badhost",
+		"evil4=ssh://-baduser@host",
+	} {
+		t.Setenv("REX_WEBUI_HOSTS", bad)
+		if _, err := config.FromEnv(nil); err == nil {
+			t.Fatalf("expected REX_WEBUI_HOSTS=%q to be rejected", bad)
+		}
+	}
+
+	t.Setenv("REX_WEBUI_HOSTS", "arm10=unix:///tmp/a")
+	t.Setenv("REX_WEBUI_METRICS_LISTEN", "bad-addr")
+	if _, err := config.FromEnv(nil); err == nil {
+		t.Fatal("expected invalid REX_WEBUI_METRICS_LISTEN to fail")
+	}
+	t.Setenv("REX_WEBUI_METRICS_LISTEN", "127.0.0.1:8080")
+	if _, err := config.FromEnv(nil); err == nil {
+		t.Fatal("expected metrics listen port 8080 to fail")
+	}
+	t.Setenv("REX_WEBUI_METRICS_LISTEN", "127.0.0.1:9090")
+	cfg, err := config.FromEnv(nil)
+	if err != nil || cfg.MetricsListenAddr != "127.0.0.1:9090" {
+		t.Fatalf("expected valid MetricsListenAddr, got (%v, %+v)", err, cfg)
 	}
 }
