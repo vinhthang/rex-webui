@@ -1416,4 +1416,113 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       globalThis.WebSocket = origWs;
     }
   });
+
+  it('bootstraps session and re-claims block ownership when initial /control handshake fails and auto-retry succeeds', async () => {
+    const origWidth = window.innerWidth;
+    const origFetch = globalThis.fetch;
+    const origWs = globalThis.WebSocket;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/hosts')) {
+        return new Response(
+          JSON.stringify({
+            hosts: [{ id: 'arm10', label: 'arm10', status: 'online', session_count: 1, sessions: [{ session_id: 's:retry', label: 'main' }] }],
+            attention: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm')), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    let ctrlAttempt = 0;
+    const ownCalls: string[][] = [];
+
+    class RetryDesktopWs {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      readyState = 1;
+      url: string;
+      constructor(url: string) {
+        this.url = url;
+        if (url.endsWith('/control')) {
+          ctrlAttempt++;
+          const attempt = ctrlAttempt;
+          queueMicrotask(() => {
+            if (attempt === 1) {
+              this.readyState = 3;
+              this.onclose?.({ code: 1006, reason: 'initial drop' });
+              return;
+            }
+            this.onopen?.();
+            this.onmessage?.({ data: JSON.stringify({ type: 'welcome', api_revision: 31, client: { client_id: 'c:retry' } }) });
+          });
+        } else {
+          queueMicrotask(() => this.onopen?.());
+        }
+      }
+      send(raw: string) {
+        if (typeof raw !== 'string') return;
+        const msg = JSON.parse(raw);
+        if (msg.method === 'session.bootstrap') {
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                seq: 1,
+                payload: {
+                  client_id: 'c:retry',
+                  attach_all: { sessions: [{ session_id: 's:retry', label: 'main' }] },
+                  selected_session: {
+                    session: { session_id: 's:retry', label: 'main' },
+                    view: {
+                      revision: 1,
+                      session_id: 's:retry',
+                      label: 'main',
+                      active_window_id: 'win:1',
+                      windows: [
+                        {
+                          window_id: 'win:1',
+                          label: 'w1',
+                          focused_block_id: 'b:retry',
+                          layers: [{ layer_id: 'l:1', kind: 'tiled', bounds: [0, 0, 1, 1], layout: { rect: [0, 0, 1, 1], block_id: 'b:retry' }, blocks: [{ block_id: 'b:retry' }] }],
+                        },
+                      ],
+                    },
+                  },
+                },
+              }),
+            }),
+          );
+          return;
+        }
+        if (msg.method === 'session.own_block') {
+          ownCalls.push(msg.payload?.block_ids ?? []);
+        }
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ type: 'response', id: msg.id, seq: 2, payload: { records: [], ports: [] } }) }),
+        );
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = RetryDesktopWs as unknown as typeof WebSocket;
+
+    try {
+      const { unmount } = render(<App />);
+      await vi.waitFor(() => expect(screen.getByTestId('terminal-pane-b:retry')).toBeInTheDocument(), { timeout: 2500 });
+      expect(screen.getByTestId('active-host-badge')).toHaveTextContent('arm10 · open');
+      await vi.waitFor(() => expect(ownCalls.length).toBeGreaterThanOrEqual(1));
+      unmount();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origWidth });
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWs;
+    }
+  });
 });

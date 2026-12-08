@@ -113,4 +113,10 @@ export class OwnershipCoordinator {
       this.ownedBySession.delete(sessionId);
     });
   }
+
+  /** Clears cached session ownership state so blocks are re-claimed after a control reconnect. */
+  reset(): void {
+    this.ownedBySession.clear();
+    this.desiredModeBySession.clear();
+  }
 }
