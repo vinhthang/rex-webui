@@ -22,8 +22,16 @@ import (
 
 type DialFunc func(ctx context.Context, host config.HostSpec) (net.Conn, error)
 
+type Options struct {
+	HandshakeTimeout  time.Duration
+	SessionTimeout    time.Duration
+	KeepaliveInterval time.Duration
+	KeepaliveTimeout  time.Duration
+}
+
 type Manager struct {
 	authSSH    config.AuthSSHConfig
+	opts       Options
 	signer     ssh.Signer
 	hostKeyCB  ssh.HostKeyCallback
 	mu         sync.Mutex
@@ -31,8 +39,25 @@ type Manager struct {
 }
 
 func NewManager(authSSH config.AuthSSHConfig) (*Manager, error) {
+	return NewManagerWithOptions(authSSH, Options{})
+}
+
+func NewManagerWithOptions(authSSH config.AuthSSHConfig, opts Options) (*Manager, error) {
+	if opts.HandshakeTimeout <= 0 {
+		opts.HandshakeTimeout = 10 * time.Second
+	}
+	if opts.SessionTimeout <= 0 {
+		opts.SessionTimeout = 10 * time.Second
+	}
+	if opts.KeepaliveInterval <= 0 {
+		opts.KeepaliveInterval = 15 * time.Second
+	}
+	if opts.KeepaliveTimeout <= 0 {
+		opts.KeepaliveTimeout = 10 * time.Second
+	}
 	m := &Manager{
 		authSSH:    authSSH,
+		opts:       opts,
 		sshClients: make(map[string]*ssh.Client),
 	}
 	var err error
@@ -198,18 +223,40 @@ func (m *Manager) getOrConnectSSH(ctx context.Context, hostID, addr, username st
 		User:            username,
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(m.signer)},
 		HostKeyCallback: m.hostKeyCB,
-		Timeout:         10 * time.Second,
+		Timeout:         m.opts.HandshakeTimeout,
 	}
-	d := net.Dialer{Timeout: 10 * time.Second}
+	d := net.Dialer{Timeout: m.opts.HandshakeTimeout}
 	rawConn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
+	deadline := time.Now().Add(m.opts.HandshakeTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = rawConn.SetDeadline(deadline)
+
+	hsDone := make(chan struct{})
+	var hsWg sync.WaitGroup
+	if ctx.Done() != nil {
+		hsWg.Add(1)
+		go func() {
+			defer hsWg.Done()
+			select {
+			case <-ctx.Done():
+				_ = rawConn.Close()
+			case <-hsDone:
+			}
+		}()
+	}
 	c, chans, reqs, err := ssh.NewClientConn(rawConn, addr, cfg)
+	close(hsDone)
+	hsWg.Wait()
 	if err != nil {
 		_ = rawConn.Close()
 		return nil, err
 	}
+	_ = rawConn.SetDeadline(time.Time{})
 	client := ssh.NewClient(c, chans, reqs)
 
 	m.mu.Lock()

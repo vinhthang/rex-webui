@@ -252,3 +252,95 @@ func TestSSHDialerKnownHostsAndConcurrentStreams(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func generateTestSSHMaterial(t *testing.T, addr string) (knownHostsPath, keyPath string) {
+	t.Helper()
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBlock, err := ssh.MarshalPrivateKey(clientPriv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	keyPath = filepath.Join(dir, "id_ed25519")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	knownHostsPath = filepath.Join(dir, "known_hosts")
+	line := fmt.Sprintf("%s %s", addr, string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())))
+	if err := os.WriteFile(knownHostsPath, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return knownHostsPath, keyPath
+}
+
+func TestSSHHandshakeTimesOutOnSilentServer(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"), goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var connsMu sync.Mutex
+	var conns []net.Conn
+	defer func() {
+		_ = ln.Close()
+		connsMu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	}()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connsMu.Lock()
+			conns = append(conns, c)
+			connsMu.Unlock()
+		}
+	}()
+
+	khPath, keyPath := generateTestSSHMaterial(t, ln.Addr().String())
+	mgr, err := rexconn.NewManagerWithOptions(config.AuthSSHConfig{
+		PrivateKeyPath: keyPath,
+		KnownHostsPath: khPath,
+	}, rexconn.Options{
+		HandshakeTimeout: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, dialErr := mgr.Dial(context.Background(), config.HostSpec{
+			ID:       "silent",
+			Endpoint: "ssh://opc@" + ln.Addr().String(),
+			RexBin:   "/usr/bin/rex",
+		})
+		errCh <- dialErr
+	}()
+
+	select {
+	case dialErr := <-errCh:
+		if dialErr == nil {
+			t.Fatal("expected handshake timeout error, got nil")
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("Dial hung past 1.5s on silent SSH server")
+	}
+}
