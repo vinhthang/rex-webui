@@ -130,17 +130,41 @@ func (m *Manager) PooledClientCount() int {
 	return len(m.sshClients)
 }
 
+func (m *Manager) resolveSSHUsername(u *url.URL) string {
+	if u.User != nil && u.User.Username() != "" {
+		return u.User.Username()
+	}
+	if curName, curErr := m.opts.CurrentUserFn(); curErr == nil {
+		return curName
+	}
+	return ""
+}
+
 func (m *Manager) ValidateHosts(hosts []config.HostSpec) error {
+	checkedSSHExec := false
 	for _, hs := range hosts {
 		u, err := url.Parse(hs.Endpoint)
 		if err != nil {
 			return fmt.Errorf("host %q endpoint: %w", hs.ID, err)
 		}
-		if u.Scheme == "ssh-exec" {
-			if _, lookErr := exec.LookPath(m.opts.SSHBinary); lookErr != nil {
-				return fmt.Errorf("host %q uses ssh-exec:// which requires %q in PATH (use ssh:// in distroless containers): %w", hs.ID, m.opts.SSHBinary, lookErr)
+		switch u.Scheme {
+		case "ssh-exec":
+			if !checkedSSHExec {
+				if _, lookErr := exec.LookPath(m.opts.SSHBinary); lookErr != nil {
+					return fmt.Errorf("host %q uses ssh-exec:// which requires %q in PATH (use ssh:// in distroless containers): %w", hs.ID, m.opts.SSHBinary, lookErr)
+				}
+				checkedSSHExec = true
 			}
-			return nil
+		case "ssh":
+			if m.signer == nil {
+				return fmt.Errorf("host %q uses ssh:// which requires SSH_PRIVATE_KEY or SSH_PRIVATE_KEY_PATH", hs.ID)
+			}
+			if m.hostKeyCB == nil {
+				return fmt.Errorf("host %q uses ssh:// which requires SSH_KNOWN_HOSTS or SSH_KNOWN_HOSTS_PATH", hs.ID)
+			}
+			if m.resolveSSHUsername(u) == "" {
+				return fmt.Errorf("host %q uses ssh:// which requires a username (e.g. ssh://user@host)", hs.ID)
+			}
 		}
 	}
 	return nil
@@ -202,15 +226,7 @@ func (m *Manager) dialSSHNative(ctx context.Context, host config.HostSpec, u *ur
 	if !strings.Contains(addr, ":") {
 		addr += ":22"
 	}
-	username := ""
-	if u.User != nil {
-		username = u.User.Username()
-	}
-	if username == "" {
-		if curName, curErr := m.opts.CurrentUserFn(); curErr == nil {
-			username = curName
-		}
-	}
+	username := m.resolveSSHUsername(u)
 	if username == "" {
 		return nil, errors.New("ssh endpoint must specify username (e.g. ssh://user@host)")
 	}
@@ -258,7 +274,6 @@ func (m *Manager) dialSSHNative(ctx context.Context, host config.HostSpec, u *ur
 		closeFn: func() error {
 			_ = stdin.Close()
 			_ = sess.Close()
-			_ = sess.Wait()
 			return nil
 		},
 	}

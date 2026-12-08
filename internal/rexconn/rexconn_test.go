@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -25,10 +26,6 @@ import (
 	"github.com/vinhthang/rex-webui/internal/config"
 	"github.com/vinhthang/rex-webui/internal/rexconn"
 )
-
-type pipeConn struct {
-	net.Conn
-}
 
 func startMockSSHRexServer(t *testing.T, handler http.Handler) (addr string, knownHostsPath string, keyPath string, wrongKnownHostsPath string, cleanup func()) {
 	t.Helper()
@@ -740,27 +737,216 @@ func TestNativeSSHQuotesRexBinAndRequiresUsername(t *testing.T) {
 func TestManagerValidateHostsRejectsMissingSSHBinaryForSSHExec(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"), goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"))
 
-	mgr, err := rexconn.NewManagerWithOptions(config.AuthSSHConfig{}, rexconn.Options{
+	// Create valid ephemeral SSH credentials for ssh:// preflight checks
+	_, _, keyPath, _, cleanup := func() (string, string, string, string, func()) {
+		return startMockSSHRexServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+	}()
+	khDir := t.TempDir()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = priv
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	khPath := filepath.Join(khDir, "kh")
+	if err := os.WriteFile(khPath, []byte("127.0.0.1:22 "+string(ssh.MarshalAuthorizedKey(sshPub))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	mgrWithCreds, err := rexconn.NewManagerWithOptions(config.AuthSSHConfig{
+		PrivateKeyPath: keyPath,
+		KnownHostsPath: khPath,
+	}, rexconn.Options{
 		SSHBinary: "/nonexistent/rex-missing-ssh",
+		CurrentUserFn: func() (string, error) {
+			return "", errors.New("no passwd entry")
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer mgr.Close()
+	defer mgrWithCreds.Close()
 
-	// ssh:// and unix:// hosts do not require local ssh binary
-	if err := mgr.ValidateHosts([]config.HostSpec{
+	// Valid ssh:// (with explicit user + credentials) and unix:// hosts do not require local ssh binary
+	if err := mgrWithCreds.ValidateHosts([]config.HostSpec{
 		{ID: "native", Endpoint: "ssh://opc@127.0.0.1:22"},
 		{ID: "local", Endpoint: "unix:///tmp/rex.sock"},
 	}); err != nil {
 		t.Fatalf("unexpected error for non-ssh-exec hosts: %v", err)
 	}
 
+	// ssh:// without explicit user and failing CurrentUserFn MUST fail fast at startup
+	if err := mgrWithCreds.ValidateHosts([]config.HostSpec{
+		{ID: "nouser", Endpoint: "ssh://127.0.0.1:22"},
+	}); err == nil || !strings.Contains(err.Error(), "username") {
+		t.Fatalf("expected missing SSH username error, got %v", err)
+	}
+
+	// Missing credentials for ssh:// must still be rejected even AFTER a valid ssh-exec:// host
+	fakeBinDir := t.TempDir()
+	fakeSSH := filepath.Join(fakeBinDir, "ssh")
+	if err := os.WriteFile(fakeSSH, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	noCredsWithSSH, err := rexconn.NewManagerWithOptions(config.AuthSSHConfig{}, rexconn.Options{
+		SSHBinary: fakeSSH,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noCredsWithSSH.Close()
+	if err := noCredsWithSSH.ValidateHosts([]config.HostSpec{
+		{ID: "exec-ok", Endpoint: "ssh-exec://arm10"},
+		{ID: "native-missing-creds", Endpoint: "ssh://opc@127.0.0.1:22"},
+	}); err == nil || !strings.Contains(err.Error(), "SSH_PRIVATE_KEY") {
+		t.Fatalf("expected ssh:// missing credentials error after ssh-exec:// host, got %v", err)
+	}
+
+	// Missing known_hosts for ssh:// must also be rejected
+	rawKey, _ := os.ReadFile(keyPath)
+	noKHMgr, err := rexconn.NewManagerWithOptions(config.AuthSSHConfig{PrivateKeyPEM: string(rawKey)}, rexconn.Options{
+		SSHBinary: fakeSSH,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noKHMgr.Close()
+	if err := noKHMgr.ValidateHosts([]config.HostSpec{
+		{ID: "native-no-kh", Endpoint: "ssh://opc@127.0.0.1:22"},
+	}); err == nil || !strings.Contains(err.Error(), "SSH_KNOWN_HOSTS") {
+		t.Fatalf("expected ssh:// missing known_hosts error, got %v", err)
+	}
+
 	// ssh-exec:// host MUST fail fast if ssh binary is missing
-	if err := mgr.ValidateHosts([]config.HostSpec{
+	if err := mgrWithCreds.ValidateHosts([]config.HostSpec{
 		{ID: "exec1", Endpoint: "ssh-exec://arm10"},
 	}); err == nil || !strings.Contains(err.Error(), "ssh-exec") {
 		t.Fatalf("expected ssh-exec missing ssh binary error, got %v", err)
+	}
+}
+
+func TestNativeSSHCloseDoesNotStallWhenRemoteDelaysExitStatus(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"), goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"))
+
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientSSHPub, err := ssh.NewPublicKey(clientPriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBlock, err := ssh.MarshalPrivateKey(clientPriv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientKeyPEM := pem.EncodeToMemory(pemBlock)
+
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if string(key.Marshal()) == string(clientSSHPub.Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("unauthorized")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseChan := make(chan struct{})
+	var srvWg sync.WaitGroup
+	srvWg.Add(1)
+	go func() {
+		defer srvWg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			srvWg.Add(1)
+			go func(conn net.Conn) {
+				defer srvWg.Done()
+				defer conn.Close()
+				_, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					ch, chReqs, err := nc.Accept()
+					if err != nil {
+						continue
+					}
+					srvWg.Add(1)
+					go func(channel ssh.Channel, in <-chan *ssh.Request) {
+						defer srvWg.Done()
+						for req := range in {
+							if req.Type == "exec" {
+								_ = req.Reply(true, nil)
+								// Hold SSH channel open after exec without sending exit-status or closing channel
+								<-releaseChan
+								_ = channel.Close()
+								return
+							}
+						}
+					}(ch, chReqs)
+				}
+			}(c)
+		}
+	}()
+	defer func() {
+		close(releaseChan)
+		_ = ln.Close()
+		srvWg.Wait()
+	}()
+
+	khLine := fmt.Sprintf("%s %s", ln.Addr().String(), string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())))
+	mgr, err := rexconn.NewManager(config.AuthSSHConfig{
+		PrivateKeyPEM:  string(clientKeyPEM),
+		KnownHostsData: khLine,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	dialConn, err := mgr.Dial(context.Background(), config.HostSpec{
+		ID:       "stall-close",
+		Endpoint: "ssh://opc@" + ln.Addr().String(),
+	})
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+
+	closedCh := make(chan error, 1)
+	go func() {
+		closedCh <- dialConn.Close()
+	}()
+
+	select {
+	case err := <-closedCh:
+		if err != nil {
+			t.Fatalf("close returned error: %v", err)
+		}
+	case <-time.After(400 * time.Millisecond):
+		t.Fatal("native ssh stdioConn.Close() stalled waiting for remote exit-status")
 	}
 }
 
