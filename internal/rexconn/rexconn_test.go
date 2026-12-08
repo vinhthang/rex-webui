@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -632,5 +633,149 @@ func TestSSHKeepaliveDropsUnresponsivePooledClient(t *testing.T) {
 	_ = c2.Close()
 	if got := connCount.Load(); got != 2 {
 		t.Fatalf("expected 2 SSH connections after keepalive eviction, got %d", got)
+	}
+}
+
+func TestManagerConfigInputsUnixDialAndDefaults(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"), goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"))
+
+	if _, err := rexconn.NewManager(config.AuthSSHConfig{PrivateKeyPEM: "bad-pem"}); err == nil {
+		t.Fatal("expected invalid PrivateKeyPEM to fail")
+	}
+	if _, err := rexconn.NewManager(config.AuthSSHConfig{PrivateKeyPath: "/nonexistent/key"}); err == nil {
+		t.Fatal("expected missing PrivateKeyPath to fail")
+	}
+	if _, err := rexconn.NewManager(config.AuthSSHConfig{KnownHostsPath: "/nonexistent/kh"}); err == nil {
+		t.Fatal("expected missing KnownHostsPath to fail")
+	}
+
+	noCredsMgr, err := rexconn.NewManager(config.AuthSSHConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noCredsMgr.Close()
+	if _, err := noCredsMgr.Dial(context.Background(), config.HostSpec{ID: "u", Endpoint: "ftp://host"}); err == nil {
+		t.Fatal("expected unsupported scheme error")
+	}
+	if _, err := noCredsMgr.Dial(context.Background(), config.HostSpec{ID: "s", Endpoint: "ssh://opc@127.0.0.1:22"}); err == nil {
+		t.Fatal("expected missing signer error")
+	}
+
+	// Unix socket with escaped space (short /tmp dir to stay within macOS 104-byte sun_path)
+	sockDir, err := os.MkdirTemp("/tmp", "rexu-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "rex test.sock")
+	uLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uLn.Close()
+	go func() {
+		c, err := uLn.Accept()
+		if err == nil {
+			_, _ = c.Write([]byte("unix-ok"))
+			_ = c.Close()
+		}
+	}()
+	uConn, err := noCredsMgr.Dial(context.Background(), config.HostSpec{
+		ID:       "unix1",
+		Endpoint: "unix://" + filepath.ToSlash(filepath.Dir(sockPath)) + "/rex%20test.sock",
+	})
+	if err != nil {
+		t.Fatalf("unix dial failed: %v", err)
+	}
+	buf, _ := io.ReadAll(uConn)
+	_ = uConn.Close()
+	if string(buf) != "unix-ok" {
+		t.Fatalf("unix read=%q want unix-ok", string(buf))
+	}
+
+	// Inline PrivateKeyPEM + KnownHostsData + empty RexBin + KeepaliveTimeout=0 default
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "pem-ok")
+	})
+	addr, khPath, keyPath, _, cleanup := startMockSSHRexServer(t, handler)
+	defer cleanup()
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	khData, err := os.ReadFile(khPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pemOnlyMgr, err := rexconn.NewManager(config.AuthSSHConfig{PrivateKeyPEM: string(keyPEM)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pemOnlyMgr.Close()
+	if _, err := pemOnlyMgr.Dial(context.Background(), config.HostSpec{ID: "s", Endpoint: "ssh://opc@" + addr}); err == nil {
+		t.Fatal("expected missing known_hosts error")
+	}
+
+	mgr, err := rexconn.NewManagerWithOptions(config.AuthSSHConfig{
+		PrivateKeyPEM:  string(keyPEM),
+		KnownHostsData: string(khData),
+	}, rexconn.Options{
+		KeepaliveInterval: 30 * time.Millisecond,
+		KeepaliveTimeout:  0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// Empty RexBin defaults to /usr/bin/rex (which mock server checks)
+	conn, err := mgr.Dial(context.Background(), config.HostSpec{
+		ID:       "pem-host",
+		Endpoint: "ssh://opc@" + addr,
+	})
+	if err != nil {
+		t.Fatalf("PEM/KnownHostsData dial failed: %v", err)
+	}
+	_, _ = fmt.Fprint(conn, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	_ = conn.Close()
+	if string(body) != "pem-ok" {
+		t.Fatalf("body=%q want pem-ok", string(body))
+	}
+	time.Sleep(80 * time.Millisecond)
+	if mgr.PooledClientCount() != 1 {
+		t.Fatalf("expected healthy KeepaliveTimeout=0 default to keep client pooled, got %d", mgr.PooledClientCount())
+	}
+
+	// Verify ssh-exec username propagation (kills line 151 mutants)
+	fakeBinDir := t.TempDir()
+	fakeSSH := filepath.Join(fakeBinDir, "ssh")
+	if err := os.WriteFile(fakeSSH, []byte("#!/bin/sh\necho \"SSH_ARGS:$*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, tc := range []struct {
+		endpoint string
+		want     string
+	}{
+		{"ssh-exec://arm10", "-T arm10 "},
+		{"ssh-exec://opc@arm10", "-T opc@arm10 "},
+	} {
+		c, err := noCredsMgr.Dial(context.Background(), config.HostSpec{ID: "se", Endpoint: tc.endpoint})
+		if err != nil {
+			t.Fatalf("ssh-exec %s: %v", tc.endpoint, err)
+		}
+		out, _ := io.ReadAll(c)
+		_ = c.Close()
+		if !strings.Contains(string(out), tc.want) {
+			t.Fatalf("endpoint %s output %q missing %q", tc.endpoint, string(out), tc.want)
+		}
 	}
 }
