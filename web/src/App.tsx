@@ -102,6 +102,7 @@ export function App() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessionView, setSessionView] = useState<SessionView | null>(null);
+  const [controlClient, setControlClient] = useState<RexControlClient | null>(null);
   const [controlStatus, setControlStatus] = useState<'connecting' | 'open' | 'reconnecting' | 'closed'>('closed');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -139,6 +140,8 @@ export function App() {
   const [draftWindowLabel, setDraftWindowLabel] = useState('');
 
   const controlRef = useRef<RexControlClient | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+  activeSessionIdRef.current = activeSessionId;
   const coordRef = useRef<OwnershipCoordinator | null>(null);
   const lastSizeRef = useRef<{ cols: number; rows: number }>({ cols: 120, rows: 36 });
   const pendingJumpRef = useRef<{ hostId: string; sessionId: string; blockId?: string } | null>(null);
@@ -297,6 +300,7 @@ export function App() {
     if (!selectedHostId) return;
     controlRef.current?.close();
     controlRef.current = null;
+    setControlClient(null);
     coordRef.current = null;
     setSessions([]);
     setActiveSessionId(null);
@@ -308,6 +312,7 @@ export function App() {
     const wsBase = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
     const ctrlUrl = `${wsBase}/api/hosts/${encodeURIComponent(selectedHostId)}/control`;
 
+    let cancelled = false;
     const ctrl = new RexControlClient({
       url: ctrlUrl,
       onConnectionState: (st, reason) => {
@@ -317,6 +322,24 @@ export function App() {
         } else if (st === 'open') {
           setErrorBanner(null);
         }
+      },
+      onReconnect: () => {
+        if (cancelled) return;
+        void ctrl
+          .bootstrap()
+          .then(async (boot) => {
+            if (cancelled) return;
+            setSessions(boot.attach_all?.sessions ?? []);
+            const curSid = activeSessionIdRef.current;
+            if (curSid) {
+              await switchSession(curSid);
+            }
+          })
+          .catch((err) => {
+            if (!cancelled) {
+              setErrorBanner(`Reconnect ${selectedHostId}: ${(err as Error).message}`);
+            }
+          });
       },
       onEvent: (evType, payload, seq) => {
         setDiagEvents((prev) => {
@@ -453,13 +476,13 @@ export function App() {
     });
 
     controlRef.current = ctrl;
+    setControlClient(ctrl);
     coordRef.current = new OwnershipCoordinator({
       own: (sid, ids) => ctrl.ownBlocks(sid, ids),
       disown: (sid, ids) => ctrl.disownBlocks(sid, ids),
       resize: (sid, bid, c, r, cw, ch) => ctrl.terminalResize(sid, bid, c, r, cw, ch),
     });
 
-    let cancelled = false;
     void ctrl
       .connect()
       .then(() => ctrl.bootstrap())
@@ -501,6 +524,7 @@ export function App() {
 
     return () => {
       cancelled = true;
+      setControlClient(null);
       ctrl.close();
     };
   }, [selectedHostId]);
@@ -779,8 +803,8 @@ export function App() {
           open={diagnosticsOpen}
           hostId={selectedHostId}
           sessionId={activeSessionId}
-          clientId={controlRef.current?.clientId ?? null}
-          lastSeq={controlRef.current?.lastSeq ?? 0}
+          clientId={controlClient?.clientId ?? null}
+          lastSeq={controlClient?.lastSeq ?? 0}
           apiRevision={activeHost?.api_revision}
           ownershipMode={ownershipMode}
           wasmReady={Boolean(wasm)}
@@ -909,14 +933,14 @@ export function App() {
                 {readerText || (readerLoading ? 'Loading terminal history...' : '(empty scrollback)')}
               </pre>
             </div>
-          ) : activeWindow && activeSessionId && sessionView?.session_id === activeSessionId && selectedHostId && controlRef.current && wasm ? (
+          ) : activeWindow && activeSessionId && sessionView?.session_id === activeSessionId && selectedHostId && controlClient && wasm ? (
             <SplitStage
               key={`${selectedHostId}-${activeSessionId}`}
               hostId={selectedHostId}
               sessionId={activeSessionId}
               windowView={activeWindow}
               ownershipMode={ownershipMode}
-              control={controlRef.current}
+              control={controlClient}
               wasm={wasm}
               fontSize={fontSize}
               paneMetaMap={paneMetaByBlock}
@@ -944,11 +968,11 @@ export function App() {
           )}
         </main>
 
-        {focusedBlockId && activeSessionId && controlRef.current && (
+        {focusedBlockId && activeSessionId && controlClient && (
           <MobileKeybar
-            onClientKey={(k) => void controlRef.current?.sendClientKey(activeSessionId, focusedBlockId, k)}
-            onWrite={(txt) => controlRef.current?.terminalWrite(activeSessionId, focusedBlockId, txt)}
-            onPaste={(txt) => controlRef.current?.sendPaste(activeSessionId, focusedBlockId, txt)}
+            onClientKey={(k) => void controlClient.sendClientKey(activeSessionId, focusedBlockId, k)}
+            onWrite={(txt) => controlClient.terminalWrite(activeSessionId, focusedBlockId, txt)}
+            onPaste={(txt) => controlClient.sendPaste(activeSessionId, focusedBlockId, txt)}
             onNextPane={handleNextPane}
             paneCount={activeBlockIds.length}
             paneIndex={focusedIndex}
@@ -1021,15 +1045,15 @@ export function App() {
           hostId={selectedHostId}
           sessionId={activeSessionId}
           blockId={focusedBlockId}
-          control={controlRef.current}
+          control={controlClient}
           onClose={() => setFilesOpen(false)}
         />
         <DiagnosticsDrawer
           open={diagnosticsOpen}
           hostId={selectedHostId}
           sessionId={activeSessionId}
-          clientId={controlRef.current?.clientId ?? null}
-          lastSeq={controlRef.current?.lastSeq ?? 0}
+          clientId={controlClient?.clientId ?? null}
+          lastSeq={controlClient?.lastSeq ?? 0}
           apiRevision={activeHost?.api_revision}
           ownershipMode={ownershipMode}
           wasmReady={Boolean(wasm)}
@@ -1348,14 +1372,14 @@ export function App() {
             </div>
           )}
 
-          {activeWindow && activeSessionId && sessionView?.session_id === activeSessionId && selectedHostId && controlRef.current && wasm ? (
+          {activeWindow && activeSessionId && sessionView?.session_id === activeSessionId && selectedHostId && controlClient && wasm ? (
             <SplitStage
               key={`${selectedHostId}-${activeSessionId}`}
               hostId={selectedHostId}
               sessionId={activeSessionId}
               windowView={activeWindow}
               ownershipMode={ownershipMode}
-              control={controlRef.current}
+              control={controlClient}
               wasm={wasm}
               fontSize={fontSize}
               paneMetaMap={paneMetaByBlock}
@@ -1392,12 +1416,12 @@ export function App() {
             </div>
           )}
 
-          {desktopComposerOpen && activeSessionId && focusedBlockId && controlRef.current && (
+          {desktopComposerOpen && activeSessionId && focusedBlockId && controlClient && (
             <div className="desktop-floating-dock">
               <MobileKeybar
-                onClientKey={(k) => void controlRef.current?.sendClientKey(activeSessionId, focusedBlockId, k)}
-                onWrite={(txt) => controlRef.current?.terminalWrite(activeSessionId, focusedBlockId, txt)}
-                onPaste={(txt) => controlRef.current?.sendPaste(activeSessionId, focusedBlockId, txt)}
+                onClientKey={(k) => void controlClient.sendClientKey(activeSessionId, focusedBlockId, k)}
+                onWrite={(txt) => controlClient.terminalWrite(activeSessionId, focusedBlockId, txt)}
+                onPaste={(txt) => controlClient.sendPaste(activeSessionId, focusedBlockId, txt)}
                 onNextPane={handleNextPane}
                 paneCount={activeBlockIds.length}
                 paneIndex={Math.max(0, activeBlockIds.indexOf(focusedBlockId))}
@@ -1421,15 +1445,15 @@ export function App() {
           hostId={selectedHostId}
           sessionId={activeSessionId}
           blockId={focusedBlockId}
-          control={controlRef.current}
+          control={controlClient}
           onClose={() => setFilesOpen(false)}
         />
         <DiagnosticsDrawer
           open={diagnosticsOpen}
           hostId={selectedHostId}
           sessionId={activeSessionId}
-          clientId={controlRef.current?.clientId ?? null}
-          lastSeq={controlRef.current?.lastSeq ?? 0}
+          clientId={controlClient?.clientId ?? null}
+          lastSeq={controlClient?.lastSeq ?? 0}
           apiRevision={activeHost?.api_revision}
           ownershipMode={ownershipMode}
           wasmReady={Boolean(wasm)}

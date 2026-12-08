@@ -13,6 +13,9 @@ export interface ControlClientOptions {
   WebSocketCtor?: typeof WebSocket;
   onEvent?: (eventType: string, payload: any, seq: number) => void;
   onConnectionState?: (state: 'connecting' | 'open' | 'reconnecting' | 'closed', reason?: string) => void;
+  onReconnect?: () => void;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
 }
 
 interface PendingReq {
@@ -25,10 +28,16 @@ export class RexControlClient {
   private readonly WebSocketCtor: typeof WebSocket;
   private readonly onEvent?: ControlClientOptions['onEvent'];
   private readonly onConnectionState?: ControlClientOptions['onConnectionState'];
+  private readonly onReconnect?: ControlClientOptions['onReconnect'];
+  private readonly reconnectBaseMs: number;
+  private readonly reconnectMaxMs: number;
   private ws: WebSocket | null = null;
   private pending = new Map<string, PendingReq>();
   private reqCounter = 0;
   private reconnectToken: string | undefined;
+  private hadWelcome = false;
+  private reconnectAttempts = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUs = false;
   private welcomePromise: Promise<void> | null = null;
   private welcomeReject: ((err: Error) => void) | null = null;
@@ -42,10 +51,17 @@ export class RexControlClient {
     this.WebSocketCtor = opts.WebSocketCtor ?? WebSocket;
     this.onEvent = opts.onEvent;
     this.onConnectionState = opts.onConnectionState;
+    this.onReconnect = opts.onReconnect;
+    this.reconnectBaseMs = opts.reconnectBaseMs ?? 250;
+    this.reconnectMaxMs = opts.reconnectMaxMs ?? 10000;
   }
 
   async connect(): Promise<void> {
     if (this.welcomePromise) return this.welcomePromise;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.closedByUs = false;
     this.onConnectionState?.(this.reconnectToken ? 'reconnecting' : 'connecting');
 
@@ -88,6 +104,9 @@ export class RexControlClient {
           return;
         }
         if (msg.type === 'welcome') {
+          const isReconnect = this.hadWelcome;
+          this.hadWelcome = true;
+          this.reconnectAttempts = 0;
           this.reconnectToken = msg.client?.reconnect_token || this.reconnectToken;
           this.clientId = msg.client?.client_id ?? this.clientId;
           this.lastSeq = 0;
@@ -96,6 +115,9 @@ export class RexControlClient {
           this.onConnectionState?.('open');
           this.startVisibilityProbe();
           resolve();
+          if (isReconnect) {
+            this.onReconnect?.();
+          }
           return;
         }
         if (msg.type === 'response') {
@@ -147,6 +169,7 @@ export class RexControlClient {
           this.onConnectionState?.('closed', ev.reason);
         } else {
           this.onConnectionState?.('reconnecting', ev.reason || `code ${ev.code}`);
+          this.scheduleReconnect();
         }
       };
     });
@@ -154,8 +177,24 @@ export class RexControlClient {
     return this.welcomePromise;
   }
 
+  private scheduleReconnect(): void {
+    if (this.closedByUs || this.reconnectBaseMs <= 0 || this.reconnectTimer) return;
+    const delayMs = Math.min(this.reconnectMaxMs, this.reconnectBaseMs * Math.pow(2, this.reconnectAttempts++));
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closedByUs) return;
+      void this.connect().catch(() => {
+        // Reconnect failure triggers onclose/onerror and schedules next backoff step
+      });
+    }, delayMs);
+  }
+
   close(): void {
     this.closedByUs = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.stopVisibilityProbe();
     const ws = this.ws;
     this.ws = null;
