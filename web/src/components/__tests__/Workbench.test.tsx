@@ -1225,4 +1225,195 @@ describe('MobileKeybar & AgentInboxDrawer', () => {
       globalThis.WebSocket = origWs;
     }
   });
+
+  it('characterizes desktop host switching, session creation, window tab rename, ownership toggle, and cross-host inbox jump', async () => {
+    const origWidth = window.innerWidth;
+    const origFetch = globalThis.fetch;
+    const origWs = globalThis.WebSocket;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/hosts')) {
+        return new Response(
+          JSON.stringify({
+            hosts: [
+              { id: 'arm10', label: 'arm10', status: 'online', session_count: 1, sessions: [{ session_id: 's:arm', label: 'arm-main' }] },
+              { id: 'gce10', label: 'gce10', status: 'online', session_count: 1, sessions: [{ session_id: 's:gce', label: 'gce-main' }] },
+            ],
+            attention: [
+              {
+                key: 'arm10|b:arm|r1',
+                host_id: 'arm10',
+                host_label: 'arm10',
+                session_id: 's:arm',
+                block_id: 'b:arm',
+                state: 'done',
+                app: 'pytest',
+                msg: 'arm10 tests done',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(readFileSync(resolve(process.cwd(), 'public/ghostsnp.wasm')), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const makeView = (sid: string, bid: string, winLabel = 'w1') => ({
+      revision: 1,
+      session_id: sid,
+      label: sid === 's:arm' ? 'arm-main' : 'gce-main',
+      active_window_id: 'win:1',
+      windows: [
+        {
+          window_id: 'win:1',
+          label: winLabel,
+          focused_block_id: bid,
+          layers: [
+            {
+              layer_id: 'layer:t',
+              kind: 'tiled',
+              bounds: [0, 0, 1, 1],
+              layout: { rect: [0, 0, 1, 1], block_id: bid },
+              blocks: [{ block_id: bid }],
+            },
+          ],
+        },
+      ],
+    });
+
+    const rpcCalls: Array<{ url: string; method: string; payload: any }> = [];
+    let gceRenamedLabel = 'gce-win';
+
+    class MockDesktopWs {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      readyState = 1;
+      url: string;
+      constructor(url: string) {
+        this.url = url;
+        queueMicrotask(() => {
+          this.onopen?.();
+          this.onmessage?.({ data: JSON.stringify({ type: 'welcome', api_revision: 31, client: { client_id: 'c:1' } }) });
+        });
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        rpcCalls.push({ url: this.url, method: msg.method, payload: msg.payload });
+        const isGce = this.url.includes('/gce10/');
+        if (msg.method === 'session.bootstrap') {
+          const sid = isGce ? 's:gce' : 's:arm';
+          const bid = isGce ? 'b:gce' : 'b:arm';
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                seq: 1,
+                payload: {
+                  client_id: 'c:1',
+                  attach_all: { sessions: [{ session_id: sid, label: isGce ? 'gce-main' : 'arm-main' }] },
+                  selected_session: { session: { session_id: sid, label: isGce ? 'gce-main' : 'arm-main' }, view: makeView(sid, bid, isGce ? gceRenamedLabel : 'arm-win') },
+                },
+              }),
+            }),
+          );
+          return;
+        }
+        if (msg.method === 'session.create') {
+          queueMicrotask(() =>
+            this.onmessage?.({ data: JSON.stringify({ type: 'response', id: msg.id, seq: 2, payload: { session_id: 's:created', label: msg.payload?.label } }) }),
+          );
+          return;
+        }
+        if (msg.method === 'session.list') {
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                seq: 2,
+                payload: { sessions: [{ session_id: 's:gce', label: 'gce-main' }, { session_id: 's:created', label: 'deploy' }] },
+              }),
+            }),
+          );
+          return;
+        }
+        if (msg.method === 'session.set_window_label') {
+          gceRenamedLabel = msg.payload?.label || gceRenamedLabel;
+        }
+        if (msg.method === 'session.attach' || msg.method === 'session.view') {
+          const sid = msg.payload?.session_id || (isGce ? 's:gce' : 's:arm');
+          const bid = sid === 's:created' ? 'b:created' : isGce ? 'b:gce' : 'b:arm';
+          const view = makeView(sid, bid, isGce ? gceRenamedLabel : 'arm-win');
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'response',
+                id: msg.id,
+                seq: 3,
+                payload: msg.method === 'session.attach' ? { view } : view,
+              }),
+            }),
+          );
+          return;
+        }
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ type: 'response', id: msg.id, seq: 4, payload: { records: [], ports: [] } }) }),
+        );
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = MockDesktopWs as unknown as typeof WebSocket;
+
+    try {
+      const { unmount } = render(<App />);
+      await vi.waitFor(() => expect(screen.getByTestId('terminal-pane-b:arm')).toBeInTheDocument());
+      expect(screen.getByTestId('active-host-badge')).toHaveTextContent('arm10');
+
+      // 1. Toggle View-Only ownership
+      const ownerBtn = screen.getByTestId('ownership-toggle');
+      expect(ownerBtn).toHaveTextContent('Owner');
+      fireEvent.click(ownerBtn);
+      expect(ownerBtn).toHaveTextContent('View-Only');
+      fireEvent.click(ownerBtn);
+      expect(ownerBtn).toHaveTextContent('Owner');
+
+      // 2. Switch to gce10 host
+      fireEvent.click(screen.getByTestId('host-item-gce10'));
+      await vi.waitFor(() => expect(screen.getByTestId('terminal-pane-b:gce')).toBeInTheDocument());
+      expect(screen.getByTestId('active-host-badge')).toHaveTextContent('gce10');
+
+      // 3. Inline rename window tab
+      fireEvent.doubleClick(screen.getByRole('button', { name: 'gce-win' }));
+      const renameInput = screen.getByDisplayValue('gce-win');
+      fireEvent.change(renameInput, { target: { value: 'ops-tab' } });
+      fireEvent.keyDown(renameInput, { key: 'Enter' });
+      await vi.waitFor(() => expect(screen.getByRole('button', { name: 'ops-tab' })).toBeInTheDocument());
+
+      // 4. Create new session on gce10
+      fireEvent.click(screen.getByTestId('new-session-btn'));
+      const sessInput = screen.getByLabelText('New session label');
+      fireEvent.change(sessInput, { target: { value: 'deploy' } });
+      fireEvent.submit(sessInput.closest('form')!);
+      await vi.waitFor(() => expect(screen.getByTestId('terminal-pane-b:created')).toBeInTheDocument());
+
+      // 5. Cross-host jump from Inbox back to arm10
+      fireEvent.click(screen.getByTestId('inbox-toggle'));
+      expect(screen.getByText(/arm10 tests done/i)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /jump/i }));
+      await vi.waitFor(() => expect(screen.getByTestId('terminal-pane-b:arm')).toBeInTheDocument());
+      expect(rpcCalls.some((c) => c.url.includes('/arm10/') && c.method === 'session.focus_block' && c.payload?.block_id === 'b:arm')).toBe(true);
+      unmount();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origWidth });
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWs;
+    }
+  });
 });
