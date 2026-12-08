@@ -59,4 +59,19 @@ describe('parseDataWelcome & RexApcDemuxer', () => {
     ]);
     expect(vtOut.join('')).toBe('before-\x1b_app_unknown_apc\x1b\\-after');
   });
+
+  it('discards oversized rex1; APC payloads exceeding 1 MiB without leaking raw escape bytes to VT', () => {
+    const events: unknown[] = [];
+    const vtOut: string[] = [];
+    const demux = new RexApcDemuxer('9876543210987654321', {
+      onMessage: (msg) => events.push(msg),
+      onVtData: (bytes) => vtOut.push(new TextDecoder().decode(bytes)),
+    });
+
+    const hugeForged = `\x1b_rex1;1111;${'A'.repeat(1024 * 1024 + 64)}\x1b\\Hello`;
+    demux.push(new TextEncoder().encode(hugeForged));
+
+    expect(events).toEqual([]);
+    expect(vtOut.join('')).toBe('Hello');
+  });
 });
