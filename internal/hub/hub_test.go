@@ -294,3 +294,61 @@ func TestHubRemovesAttentionOnPluralIDsPayload(t *testing.T) {
 	}
 	t.Fatalf("expected plural program_status_removed to clear attention (sawOnline=%v): %+v", sawOnline, h.Snapshot())
 }
+
+func TestHubMarksHostDegradedWhenPingUnanswered(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rex.control.v1"}})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		var hello map[string]any
+		if err := wsjson.Read(r.Context(), conn, &hello); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{"type": "welcome", "api_revision": 31})
+
+		var req struct {
+			ID     string `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := wsjson.Read(r.Context(), conn, &req); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{
+			"type":    "response",
+			"id":      req.ID,
+			"seq":     0,
+			"payload": map[string]any{"sessions": []map[string]any{{"session_id": "s1", "label": "work"}}},
+		})
+		// Simulate blackholed half-open socket: stop reading so pings are never answered
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	dialer := func(ctx context.Context, _ config.HostSpec) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	}
+
+	h := hub.NewWithOptions([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, dialer, hub.Options{
+		PingInterval: 60 * time.Millisecond,
+		PingTimeout:  60 * time.Millisecond,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go h.Run(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	sawOnline := false
+	for time.Now().Before(deadline) {
+		st := h.Snapshot().Hosts[0]
+		if st.Status == "online" {
+			sawOnline = true
+		} else if sawOnline && st.Status == "degraded" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected online -> degraded on unanswered ping (sawOnline=%v), got %+v", sawOnline, h.Snapshot().Hosts[0])
+}
