@@ -8,6 +8,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/vinhthang/rex-webui/internal/version"
 )
 
 type HostSpec struct {
@@ -51,8 +53,8 @@ func FromEnv(cli *CLIOverrides) (Config, error) {
 		Port:          8767,
 		PublicBaseURL: strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")),
 		ProxySecret:   strings.TrimSpace(os.Getenv("PROXY_AUTH_SECRET")),
-		RexAppName:    "rex-webui",
-		RexVersion:    "0.5.0",
+		RexAppName:    version.AppName,
+		RexVersion:    version.AppVersion,
 	}
 
 	if rawPort := strings.TrimSpace(os.Getenv("PORT")); rawPort != "" {

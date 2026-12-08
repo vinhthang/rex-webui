@@ -2,7 +2,6 @@ package wsproxy
 
 import (
 	"context"
-	"errors"
 	"log"
 	"net"
 	"net/http"
@@ -34,7 +33,7 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, dialFn DialUpstreamFn, up
 		return
 	}
 
-	httpClient := singleUseHTTPClient(rawConn)
+	httpClient := SingleConnHTTPClient(rawConn)
 	compression := websocket.CompressionDisabled
 
 	upConn, upResp, err := websocket.Dial(ctx, "ws://rex.local"+upstreamPath, &websocket.DialOptions{
@@ -123,21 +122,4 @@ func requestedSubprotocols(vals []string) []string {
 		}
 	}
 	return out
-}
-
-func singleUseHTTPClient(conn net.Conn) *http.Client {
-	var once sync.Once
-	return &http.Client{
-		Transport: &http.Transport{
-			DisableCompression: true,
-			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-				var out net.Conn
-				once.Do(func() { out = conn })
-				if out == nil {
-					return nil, errors.New("single-use dialer exhausted")
-				}
-				return out, nil
-			},
-		},
-	}
 }
