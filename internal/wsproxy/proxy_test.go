@@ -158,3 +158,18 @@ func TestProxyMasksUpstreamErrorsAndNormalizesReservedCloseCodes(t *testing.T) {
 		t.Fatal("timed out waiting for upstream close")
 	}
 }
+
+func TestIsValidWireCloseCodeBoundaries(t *testing.T) {
+	valid := []websocket.StatusCode{1000, 1001, 1002, 1003, 1007, 1010, 1014, 3000, 4000, 4999}
+	for _, c := range valid {
+		if !wsproxy.IsValidWireCloseCode(c) {
+			t.Fatalf("expected close code %d to be valid on wire", c)
+		}
+	}
+	invalid := []websocket.StatusCode{-1, 0, 999, 1004, 1005, 1006, 1015, 2999, 5000}
+	for _, c := range invalid {
+		if wsproxy.IsValidWireCloseCode(c) {
+			t.Fatalf("expected close code %d to be invalid on wire", c)
+		}
+	}
+}

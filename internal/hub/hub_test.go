@@ -607,8 +607,14 @@ func TestHubPrunesStaleSessionAttentionAndResetsBackoffOnReconnect(t *testing.T)
 	}))
 	defer srv.Close()
 
+	srv2 := mockControlServer(t, "gce10")
+	defer srv2.Close()
+
 	var dialAttempts atomic.Int32
-	dialer := func(ctx context.Context, _ config.HostSpec) (net.Conn, error) {
+	dialer := func(ctx context.Context, host config.HostSpec) (net.Conn, error) {
+		if host.ID == "gce10" {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", srv2.Listener.Addr().String())
+		}
 		// Fail first 3 dials so backoff climbs to 1.6s before session #1 goes online
 		if dialAttempts.Add(1) <= 3 {
 			return nil, errors.New("transient dial error")
@@ -616,7 +622,10 @@ func TestHubPrunesStaleSessionAttentionAndResetsBackoffOnReconnect(t *testing.T)
 		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	}
 
-	h := hub.New([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, dialer)
+	h := hub.New([]config.HostSpec{
+		{ID: "arm10", Label: "arm10"},
+		{ID: "gce10", Label: "gce10"},
+	}, dialer)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	go h.Run(ctx)
@@ -624,13 +633,15 @@ func TestHubPrunesStaleSessionAttentionAndResetsBackoffOnReconnect(t *testing.T)
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		snap := h.Snapshot()
-		if connNum.Load() >= 2 && snap.Hosts[0].Status == "online" && len(snap.Hosts[0].Sessions) == 1 && snap.Hosts[0].Sessions[0].SessionID == "session:new" {
+		if connNum.Load() >= 2 && snap.Hosts[0].Status == "online" && len(snap.Hosts[0].Sessions) == 1 && snap.Hosts[0].Sessions[0].SessionID == "session:new" && len(snap.Attention) > 0 {
 			delta := time.Duration(reconnectDeltaNanos.Load())
 			if delta > 600*time.Millisecond {
 				t.Fatalf("expected backoff reset to ~200ms after online session, reconnect took %v", delta)
 			}
-			if len(snap.Attention) != 0 {
-				t.Fatalf("expected stale session:old attention to be pruned on reconnect, got %+v", snap.Attention)
+			for _, a := range snap.Attention {
+				if a.HostID == "arm10" {
+					t.Fatalf("expected stale arm10 session:old attention to be pruned on reconnect, got %+v", snap.Attention)
+				}
 			}
 			return
 		}

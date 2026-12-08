@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"github.com/vinhthang/rex-webui/internal/auth"
 	"github.com/vinhthang/rex-webui/internal/config"
 	"github.com/vinhthang/rex-webui/internal/hub"
@@ -179,5 +182,90 @@ func TestMetricsProtectedOnMainMuxAndServedOnMetricsHandler(t *testing.T) {
 	mh.ServeHTTP(recHosts, httptest.NewRequest(http.MethodGet, "/api/hosts", nil))
 	if recHosts.Code != http.StatusNotFound {
 		t.Fatalf("MetricsHandler /api/hosts got %d want 404", recHosts.Code)
+	}
+}
+
+func TestServerEdgePathsAndSSEDefaultHeartbeat(t *testing.T) {
+	// 1. SSE with default SSEHeartbeat=0 must not panic on NewTicker(0)
+	sZero := server.New(config.Config{
+		Port:     8767,
+		DevLocal: true,
+		Hosts:    []config.HostSpec{{ID: "arm10", Label: "arm10"}},
+	}, nil, hub.New([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, nil), nil, fstest.MapFS{})
+	ts := httptest.NewServer(sZero.Handler())
+	defer ts.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/fleet/events", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	// 2. Empty static FS returns 404 when index.html is missing
+	rec404 := httptest.NewRecorder()
+	sZero.Handler().ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/missing", nil))
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("missing index.html got %d want 404", rec404.Code)
+	}
+
+	// 3. proxyHostWS returns 503 when dial == nil, and 404 for unknown host when dial != nil
+	rec503 := httptest.NewRecorder()
+	sZero.Handler().ServeHTTP(rec503, httptest.NewRequest(http.MethodGet, "/api/hosts/arm10/control", nil))
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil dialer got %d want 503", rec503.Code)
+	}
+	sDial := server.New(config.Config{Port: 8767, DevLocal: true}, nil, hub.New(nil, nil), func(context.Context, config.HostSpec) (net.Conn, error) {
+		return nil, context.DeadlineExceeded
+	}, nil)
+	recUnknown := httptest.NewRecorder()
+	sDial.Handler().ServeHTTP(recUnknown, httptest.NewRequest(http.MethodGet, "/api/hosts/unknown/data", nil))
+	if recUnknown.Code != http.StatusNotFound {
+		t.Fatalf("unknown host got %d want 404", recUnknown.Code)
+	}
+
+	// 4. Metrics counts online hosts accurately
+	mockCtrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rex.control.v1"}})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		var hello map[string]any
+		if err := wsjson.Read(r.Context(), c, &hello); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), c, map[string]any{"type": "welcome", "api_revision": 31})
+		var reqObj struct {
+			ID string `json:"id"`
+		}
+		if err := wsjson.Read(r.Context(), c, &reqObj); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), c, map[string]any{"type": "response", "id": reqObj.ID, "seq": 0, "payload": map[string]any{"sessions": []any{}}})
+		<-r.Context().Done()
+	}))
+	defer mockCtrl.Close()
+
+	h := hub.New([]config.HostSpec{{ID: "arm10", Label: "arm10"}}, func(ctx context.Context, _ config.HostSpec) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", mockCtrl.Listener.Addr().String())
+	})
+	hCtx, hCancel := context.WithCancel(context.Background())
+	defer hCancel()
+	go h.Run(hCtx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap := h.Snapshot(); len(snap.Hosts) == 1 && snap.Hosts[0].Status == "online" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	sOnline := server.New(config.Config{Port: 8767, DevLocal: true}, nil, h, nil, nil)
+	recMetrics := httptest.NewRecorder()
+	sOnline.MetricsHandler().ServeHTTP(recMetrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(recMetrics.Body.String(), "rex_webui_hosts_online 1") {
+		t.Fatalf("expected rex_webui_hosts_online 1, got:\n%s", recMetrics.Body.String())
 	}
 }

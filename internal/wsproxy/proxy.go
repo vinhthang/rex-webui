@@ -85,7 +85,7 @@ func pump(ctx context.Context, src, dst *websocket.Conn) {
 		typ, data, err := src.Read(ctx)
 		if err != nil {
 			code := websocket.CloseStatus(err)
-			if isValidWireCloseCode(code) {
+			if IsValidWireCloseCode(code) {
 				_ = dst.Close(code, "")
 			} else if code == websocket.StatusNoStatusRcvd {
 				_ = dst.Close(websocket.StatusNormalClosure, "")
@@ -105,7 +105,7 @@ func pump(ctx context.Context, src, dst *websocket.Conn) {
 	}
 }
 
-func isValidWireCloseCode(code websocket.StatusCode) bool {
+func IsValidWireCloseCode(code websocket.StatusCode) bool {
 	return code == websocket.StatusNormalClosure ||
 		(code >= 1001 && code <= 1003) ||
 		(code >= 1007 && code <= 1014) ||
