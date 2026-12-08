@@ -3,10 +3,12 @@ package hub_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -529,4 +531,121 @@ func TestHubIgnoresInvalidEventsAndDefaultsPingTimeout(t *testing.T) {
 	if snap := h.Snapshot(); snap.Hosts[0].Status != "online" || snap.Hosts[0].SessionCount != 0 {
 		t.Fatalf("unexpected host state: %+v", snap.Hosts[0])
 	}
+}
+
+func TestHubPrunesStaleSessionAttentionAndResetsBackoffOnReconnect(t *testing.T) {
+	var connNum atomic.Int32
+	var onlineAtNanos atomic.Int64
+	var reconnectDeltaNanos atomic.Int64
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rex.control.v1"}})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		n := connNum.Add(1)
+		if n == 2 {
+			reconnectDeltaNanos.Store(time.Now().UnixNano() - onlineAtNanos.Load())
+		}
+
+		var hello map[string]any
+		if err := wsjson.Read(r.Context(), conn, &hello); err != nil {
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, map[string]any{"type": "welcome", "api_revision": 31})
+
+		var req struct {
+			ID     string `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := wsjson.Read(r.Context(), conn, &req); err != nil {
+			return
+		}
+
+		if n == 1 {
+			_ = wsjson.Write(r.Context(), conn, map[string]any{
+				"type":    "response",
+				"id":      req.ID,
+				"seq":     0,
+				"payload": map[string]any{"sessions": []map[string]any{{"session_id": "session:old", "label": "old"}}},
+			})
+			_ = wsjson.Write(r.Context(), conn, map[string]any{
+				"type": "event",
+				"seq":  1,
+				"payload": map[string]any{
+					"type": "session_event",
+					"payload": map[string]any{
+						"session_id": "session:old",
+						"event": map[string]any{
+							"type": "block_event",
+							"payload": map[string]any{
+								"block_id": "block:old",
+								"name":     "program_status_changed",
+								"payload": map[string]any{
+									"id":     "rec-old",
+									"record": map[string]any{"state": "done", "app": "bash", "msg": "stale"},
+								},
+							},
+						},
+					},
+				},
+			})
+			time.Sleep(50 * time.Millisecond)
+			onlineAtNanos.Store(time.Now().UnixNano())
+			return
+		}
+
+		_ = wsjson.Write(r.Context(), conn, map[string]any{
+			"type":    "response",
+			"id":      req.ID,
+			"seq":     0,
+			"payload": map[string]any{"sessions": []map[string]any{{"session_id": "session:new", "label": "new"}}},
+		})
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	srv2 := mockControlServer(t, "gce10")
+	defer srv2.Close()
+
+	var dialAttempts atomic.Int32
+	dialer := func(ctx context.Context, host config.HostSpec) (net.Conn, error) {
+		if host.ID == "gce10" {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", srv2.Listener.Addr().String())
+		}
+		// Fail first 3 dials so backoff climbs to 1.6s before session #1 goes online
+		if dialAttempts.Add(1) <= 3 {
+			return nil, errors.New("transient dial error")
+		}
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	}
+
+	h := hub.New([]config.HostSpec{
+		{ID: "arm10", Label: "arm10"},
+		{ID: "gce10", Label: "gce10"},
+	}, dialer)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go h.Run(ctx)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := h.Snapshot()
+		if connNum.Load() >= 2 && snap.Hosts[0].Status == "online" && len(snap.Hosts[0].Sessions) == 1 && snap.Hosts[0].Sessions[0].SessionID == "session:new" && len(snap.Attention) > 0 {
+			delta := time.Duration(reconnectDeltaNanos.Load())
+			if delta > 600*time.Millisecond {
+				t.Fatalf("expected backoff reset to ~200ms after online session, reconnect took %v", delta)
+			}
+			for _, a := range snap.Attention {
+				if a.HostID == "arm10" {
+					t.Fatalf("expected stale arm10 session:old attention to be pruned on reconnect, got %+v", snap.Attention)
+				}
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("did not complete reconnect in time (connNum=%d): %+v", connNum.Load(), h.Snapshot())
 }

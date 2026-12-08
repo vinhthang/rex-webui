@@ -2,7 +2,7 @@ package wsproxy
 
 import (
 	"context"
-	"errors"
+	"log"
 	"net"
 	"net/http"
 	"strings"
@@ -28,11 +28,12 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, dialFn DialUpstreamFn, up
 	ctx := r.Context()
 	rawConn, err := dialFn(ctx)
 	if err != nil {
-		http.Error(w, "upstream rex dial failed: "+err.Error(), http.StatusBadGateway)
+		log.Printf("wsproxy upstream dial failed (%s): %v", upstreamPath, err)
+		http.Error(w, "upstream connection failed", http.StatusBadGateway)
 		return
 	}
 
-	httpClient := singleUseHTTPClient(rawConn)
+	httpClient := SingleConnHTTPClient(rawConn)
 	compression := websocket.CompressionDisabled
 
 	upConn, upResp, err := websocket.Dial(ctx, "ws://rex.local"+upstreamPath, &websocket.DialOptions{
@@ -42,7 +43,8 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, dialFn DialUpstreamFn, up
 	})
 	if err != nil {
 		_ = rawConn.Close()
-		http.Error(w, "upstream rex websocket handshake failed: "+err.Error(), http.StatusBadGateway)
+		log.Printf("wsproxy upstream handshake failed (%s): %v", upstreamPath, err)
+		http.Error(w, "upstream connection failed", http.StatusBadGateway)
 		return
 	}
 
@@ -83,8 +85,10 @@ func pump(ctx context.Context, src, dst *websocket.Conn) {
 		typ, data, err := src.Read(ctx)
 		if err != nil {
 			code := websocket.CloseStatus(err)
-			if code != -1 {
+			if IsValidWireCloseCode(code) {
 				_ = dst.Close(code, "")
+			} else if code == websocket.StatusNoStatusRcvd {
+				_ = dst.Close(websocket.StatusNormalClosure, "")
 			} else {
 				_ = dst.CloseNow()
 			}
@@ -101,6 +105,13 @@ func pump(ctx context.Context, src, dst *websocket.Conn) {
 	}
 }
 
+func IsValidWireCloseCode(code websocket.StatusCode) bool {
+	return code == websocket.StatusNormalClosure ||
+		(code >= 1001 && code <= 1003) ||
+		(code >= 1007 && code <= 1014) ||
+		(code >= 3000 && code <= 4999)
+}
+
 func requestedSubprotocols(vals []string) []string {
 	var out []string
 	for _, v := range vals {
@@ -111,21 +122,4 @@ func requestedSubprotocols(vals []string) []string {
 		}
 	}
 	return out
-}
-
-func singleUseHTTPClient(conn net.Conn) *http.Client {
-	var once sync.Once
-	return &http.Client{
-		Transport: &http.Transport{
-			DisableCompression: true,
-			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-				var out net.Conn
-				once.Do(func() { out = conn })
-				if out == nil {
-					return nil, errors.New("single-use dialer exhausted")
-				}
-				return out, nil
-			},
-		},
-	}
 }

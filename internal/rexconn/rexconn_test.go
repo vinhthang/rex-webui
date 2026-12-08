@@ -141,7 +141,7 @@ func startMockSSHRexServer(t *testing.T, handler http.Handler) (addr string, kno
 							if req.Type == "exec" {
 								var payload struct{ Cmd string }
 								_ = ssh.Unmarshal(req.Payload, &payload)
-								if payload.Cmd != "/usr/bin/rex __internal dial-stdio" {
+								if payload.Cmd != "'/usr/bin/rex' __internal dial-stdio" && payload.Cmd != "'/opt/rex bin/rex' __internal dial-stdio" {
 									_ = req.Reply(false, nil)
 									return
 								}
@@ -636,6 +636,107 @@ func TestSSHKeepaliveDropsUnresponsivePooledClient(t *testing.T) {
 	}
 }
 
+func TestSSHExecPassesDoubleDashAndIncludesStderrOnFailure(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"), goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"))
+
+	dir := t.TempDir()
+	argvScript := filepath.Join(dir, "fake-ssh-argv.sh")
+	if err := os.WriteFile(argvScript, []byte("#!/bin/sh\necho \"ARGV:$*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgr1, err := rexconn.NewManagerWithOptions(config.AuthSSHConfig{}, rexconn.Options{SSHBinary: argvScript})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr1.Close()
+
+	c1, err := mgr1.Dial(context.Background(), config.HostSpec{ID: "arm10", Endpoint: "ssh-exec://arm10"})
+	if err != nil {
+		t.Fatalf("dial argvScript: %v", err)
+	}
+	out, readErr := io.ReadAll(c1)
+	_ = c1.Close()
+	if readErr != nil {
+		t.Fatalf("read argvScript: %v", readErr)
+	}
+	if !strings.Contains(string(out), "-T -- arm10 ") {
+		t.Fatalf("expected '--' before alias in ssh argv, got %q", string(out))
+	}
+
+	errScript := filepath.Join(dir, "fake-ssh-err.sh")
+	if err := os.WriteFile(errScript, []byte("#!/bin/sh\necho \"ssh-exec-diag: host unreachable\" >&2\nexit 255\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgr2, err := rexconn.NewManagerWithOptions(config.AuthSSHConfig{}, rexconn.Options{SSHBinary: errScript})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr2.Close()
+
+	c2, err := mgr2.Dial(context.Background(), config.HostSpec{ID: "arm10", Endpoint: "ssh-exec://arm10"})
+	if err != nil {
+		t.Fatalf("dial errScript: %v", err)
+	}
+	_, readErr = io.ReadAll(c2)
+	_ = c2.Close()
+	if readErr == nil || !strings.Contains(readErr.Error(), "ssh-exec-diag: host unreachable") {
+		t.Fatalf("expected stderr diagnostic in Read error on non-zero ssh exit, got %v", readErr)
+	}
+}
+
+func TestNativeSSHQuotesRexBinAndRequiresUsername(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"), goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"))
+
+	addr, khPath, keyPath, _, cleanup := startMockSSHRexServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cleanup()
+
+	// D4: missing URL username when CurrentUserFn fails must fail explicitly
+	noUserMgr, err := rexconn.NewManagerWithOptions(config.AuthSSHConfig{
+		PrivateKeyPath: keyPath,
+		KnownHostsPath: khPath,
+	}, rexconn.Options{
+		CurrentUserFn: func() (string, error) { return "", fmt.Errorf("no passwd entry") },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noUserMgr.Close()
+	if _, err := noUserMgr.Dial(context.Background(), config.HostSpec{
+		ID:       "nouser",
+		Endpoint: "ssh://" + addr,
+	}); err == nil || !strings.Contains(err.Error(), "username") {
+		t.Fatalf("expected explicit username error when user.Current fails, got %v", err)
+	}
+
+	// Verify native SSH single-quotes RexBin containing spaces
+	mgr, err := rexconn.NewManager(config.AuthSSHConfig{
+		PrivateKeyPath: keyPath,
+		KnownHostsPath: khPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	c, err := mgr.Dial(context.Background(), config.HostSpec{
+		ID:       "spaced",
+		Endpoint: "ssh://opc@" + addr,
+		RexBin:   "/opt/rex bin/rex",
+	})
+	if err != nil {
+		t.Fatalf("dial with spaced rex_bin failed: %v", err)
+	}
+	_, _ = fmt.Fprint(c, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatalf("expected mock server to accept quoted '/opt/rex bin/rex': %v", err)
+	}
+	_ = resp.Body.Close()
+	_ = c.Close()
+}
+
 func TestManagerConfigInputsUnixDialAndDefaults(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"), goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"))
 
@@ -765,8 +866,8 @@ func TestManagerConfigInputsUnixDialAndDefaults(t *testing.T) {
 		endpoint string
 		want     string
 	}{
-		{"ssh-exec://arm10", "-T arm10 "},
-		{"ssh-exec://opc@arm10", "-T opc@arm10 "},
+		{"ssh-exec://arm10", "-T -- arm10 "},
+		{"ssh-exec://opc@arm10", "-T -- opc@arm10 "},
 	} {
 		c, err := noCredsMgr.Dial(context.Background(), config.HostSpec{ID: "se", Endpoint: tc.endpoint})
 		if err != nil {

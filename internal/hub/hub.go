@@ -3,10 +3,8 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +12,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/vinhthang/rex-webui/internal/config"
+	"github.com/vinhthang/rex-webui/internal/version"
+	"github.com/vinhthang/rex-webui/internal/wsproxy"
 )
 
 type DialFunc func(ctx context.Context, host config.HostSpec) (net.Conn, error)
@@ -180,9 +180,12 @@ func (h *Hub) watchHost(ctx context.Context, spec config.HostSpec) {
 		if ctx.Err() != nil {
 			return
 		}
-		err := h.runSingleSession(ctx, spec)
+		wasOnline, err := h.runSingleSession(ctx, spec)
 		if ctx.Err() != nil {
 			return
+		}
+		if wasOnline {
+			backoff = 200 * time.Millisecond
 		}
 		if err != nil {
 			h.setDegraded(spec, err)
@@ -194,9 +197,11 @@ func (h *Hub) watchHost(ctx context.Context, spec config.HostSpec) {
 			return
 		case <-timer.C:
 		}
-		backoff *= 2
-		if backoff > 10*time.Second {
-			backoff = 10 * time.Second
+		if !wasOnline {
+			backoff *= 2
+			if backoff > 10*time.Second {
+				backoff = 10 * time.Second
+			}
 		}
 	}
 }
@@ -205,27 +210,15 @@ func (h *Hub) nextReqID(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, h.reqSeq.Add(1))
 }
 
-func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error {
+func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) (bool, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	rawConn, err := h.dial(dialCtx, spec)
 	cancel()
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	var used bool
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			DisableCompression: true,
-			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-				if used {
-					return nil, errors.New("exhausted")
-				}
-				used = true
-				return rawConn, nil
-			},
-		},
-	}
+	httpClient := wsproxy.SingleConnHTTPClient(rawConn)
 
 	wsCtx, wsCancel := context.WithTimeout(ctx, 15*time.Second)
 	ws, _, err := websocket.Dial(wsCtx, "ws://rex.local/api/control", &websocket.DialOptions{
@@ -235,10 +228,11 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error 
 	wsCancel()
 	if err != nil {
 		_ = rawConn.Close()
-		return err
+		return false, err
 	}
 	ws.SetReadLimit(4 * 1024 * 1024)
 
+	wasOnline := false
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	var pingWg sync.WaitGroup
 	defer func() {
@@ -271,18 +265,18 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error 
 
 	hello := map[string]any{
 		"type":             "hello",
-		"api_revision":     31,
-		"api_min_revision": 24,
+		"api_revision":     version.APIRevision,
+		"api_min_revision": version.APIMinRevision,
 		"client": map[string]any{
 			"kind":     "app",
 			"platform": "web",
-			"name":     "rex-webui-hub",
-			"version":  "0.5.0",
+			"name":     version.AppName + "-hub",
+			"version":  version.AppVersion,
 			"label":    "hub-" + spec.ID,
 		},
 	}
 	if err := wsjson.Write(sessCtx, ws, hello); err != nil {
-		return err
+		return wasOnline, err
 	}
 
 	var welcome struct {
@@ -290,10 +284,10 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error 
 		APIRevision int    `json:"api_revision"`
 	}
 	if err := wsjson.Read(sessCtx, ws, &welcome); err != nil {
-		return err
+		return wasOnline, err
 	}
 	if welcome.Type != "welcome" {
-		return fmt.Errorf("expected welcome, got %q", welcome.Type)
+		return wasOnline, fmt.Errorf("expected welcome, got %q", welcome.Type)
 	}
 
 	attachReqID := h.nextReqID("attach")
@@ -303,13 +297,13 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error 
 		"method":  "session.attach_all",
 		"payload": map[string]any{"event_scope": "all"},
 	}); err != nil {
-		return err
+		return wasOnline, err
 	}
 
 	for {
 		var raw map[string]json.RawMessage
 		if err := wsjson.Read(sessCtx, ws, &raw); err != nil {
-			return err
+			return wasOnline, err
 		}
 		var msgType string
 		_ = json.Unmarshal(raw["type"], &msgType)
@@ -327,12 +321,16 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error 
 			_ = json.Unmarshal(b, &resp)
 			if resp.ID == attachReqID {
 				if resp.Error != nil {
-					return fmt.Errorf("%s: %s", resp.Error.Code, resp.Error.Message)
+					return wasOnline, fmt.Errorf("%s: %s", resp.Error.Code, resp.Error.Message)
 				}
 				var attachRes struct {
 					Sessions []SessionSummary `json:"sessions"`
 				}
 				_ = json.Unmarshal(resp.Payload, &attachRes)
+				active := make(map[string]bool, len(attachRes.Sessions))
+				for _, s := range attachRes.Sessions {
+					active[s.SessionID] = true
+				}
 				h.mu.Lock()
 				st := h.hosts[spec.ID]
 				st.Status = "online"
@@ -342,7 +340,13 @@ func (h *Hub) runSingleSession(ctx context.Context, spec config.HostSpec) error 
 				st.Sessions = attachRes.Sessions
 				st.SessionCount = len(attachRes.Sessions)
 				h.hosts[spec.ID] = st
+				for k, item := range h.attention {
+					if item.HostID == spec.ID && !active[item.SessionID] {
+						delete(h.attention, k)
+					}
+				}
 				h.mu.Unlock()
+				wasOnline = true
 				h.notify()
 			}
 		case "event":
